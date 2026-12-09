@@ -43,6 +43,9 @@ func openPebble(cfg Config) (Backend, error) {
 		WALBytesPerSync:             0,
 		WALDir:                      cfg.WALDir,
 	}
+	if cfg.PebbleFS != nil {
+		opts.FS = cfg.PebbleFS
+	}
 	db, err := pebble.Open(cfg.Dir, opts)
 	if err != nil {
 		return nil, err

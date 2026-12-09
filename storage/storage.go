@@ -6,6 +6,8 @@ import (
 	"io"
 	"sort"
 	"sync"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 var (
@@ -38,6 +40,7 @@ type Config struct {
 	Database              string // Spanner database resource name
 	Prefix                string // optional key/object namespace prefix
 	GCSAutoCheckpointSegs int    // GCS auto-checkpoint threshold in .seg count (0 = default 1000, <0 disables)
+	PebbleFS              vfs.FS // optional Pebble VFS override (nil uses vfs.Default; used for strict power-loss testing)
 }
 
 // Backend is the persistent ordered key-value engine interface.
