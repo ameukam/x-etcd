@@ -170,22 +170,21 @@ Independent technical reviews surfaced five WAL/durability defects, each fixed a
 | W6a Watch Fanout Seq (500w×500p) | `69,116/s` (`[67k, 69k, 72k]`) | `6.81 / 19.49 ms` | `72,881/s` (`[45k, 73k, 89k]`) | `7.09 / 17.55 ms` | `1.05×` / `0.99×` / `1.11×` |
 | W6b Watch Fanout Conc (1000w×16w) | `756,503/s` (`[764k, 726k, 757k]`) | `78.0 / 147.8 ms` | `1,080,091/s` (`[640k, 1.10M, 1.08M]`) | `16.7 / 30.0 ms` | `1.43×` / `1.26×` / `4.92×` |
 
-### 4.4 Post-Revert Verification Run (`n=1`, `ROUNDS=1 ./benchmarking/run_ab_etcd.sh`)
+### 4.4 Clean Post-Revert `n=3` Alternating Run (`f36df30`, `ROUNDS=3 ./benchmarking/run_ab_etcd.sh`)
 
-*Executed on the pre-commit post-revert tree (identical code to the initial public release; `4 MiB/16 MiB` server HTTP/2 windows restored, `MarshalChunked`, `limit > 0` `liveSnap`, `16 MiB` Pebble memtable; `run_ab_etcd.sh` passed bare `host:port`, so `stripURLScheme` was a no-op) directly via `ROUNDS=1 ./benchmarking/run_ab_etcd.sh` (`0` errors, `lc = 1` on all 6 nodes). Disk: `x-etcd` `192.5–192.6 MB`/node vs `etcd` `411.5 MB`/node. `wal_fsync_avg`: `x-etcd` `5.86–6.36 ms` vs `etcd` `6.88–7.43 ms`. Follower RSS: `x-etcd` `44.1–44.7 MB` vs `etcd` `75.4–76.6 MB`; Leader RSS (post-W6b): `x-etcd` `222.6 MB` vs `etcd` `144.8 MB`.*
+*Executed directly via `ROUNDS=3 ./benchmarking/run_ab_etcd.sh` on `f36df30` (`4 MiB/16 MiB` server HTTP/2 windows restored, `8 MiB` byte-budget Raft log compaction, `MarshalChunked`, `limit > 0` `liveSnap`, `16 MiB` Pebble memtable). All 54 workload runs (`27` `etcd` + `27` `x-etcd`): **`0` errors**, **`lc = 1`** on all 18 nodes. Disk: `x-etcd` **`153.7–171.5 MB`/node** vs `etcd` **`438.9–444.4 MB`/node** (`2.6–2.8×` smaller). `wal_fsync_avg`: `x-etcd` `5.38–6.13 ms` vs `etcd` `5.50–6.24 ms`. Leader RSS (post-W6b): `x-etcd` `190.1 / 222.1 / 255.6 MB` (med `222.1 MB`) vs `etcd` `225.7 / 146.9 / 221.2 MB` (med `221.2 MB`); Follower RSS: `x-etcd` `53.6–119.9 MB` vs `etcd` `77.4–88.7 MB`.*
 
-| Workload (`n=1` smoke check) | `etcd v3.7.4` | `etcd` p50 / p99 | `x-etcd` | `x-etcd` p50 / p99 | Ratio (ops / p99) |
+| Workload (3-Node HA Raft, n=3) | `etcd v3.7.4` med (runs) | `etcd` p50 / p99 | `x-etcd` med (runs) | `x-etcd` p50 / p99 | Ratio (med / meanR / p99) |
 |---|---|---|---|---|---|
-| W1 Lease CAS (256B, 64w) | `1,809.1/s` | `23.50 / 138.84 ms` | `3,810.6/s` | `16.78 / 32.68 ms` | `2.11×` / `4.25×` |
-| W2 Pod Put (20KB, 32w) | `927.2/s` | `26.04 / 139.16 ms` | `1,572.5/s` | `19.05 / 46.02 ms` | `1.70×` / `3.02×` |
-| W3a Linear Get Leader (64w) | `85,317.0/s` | `0.68 / 1.97 ms` | `115,103.6/s` | `0.45 / 1.90 ms` | `1.35×` / `1.03×` |
-| W3b Linear Get Follower (64w) | `85,272.6/s` | `0.70 / 1.69 ms` | `107,150.1/s` | `0.52 / 1.74 ms` | `1.26×` / `0.97×` |
-| W4 10k-Key 20MB LIST (Idle) | `38.6/s` | `20.32 / 36.51 ms` | `57.9/s` | `13.98 / 15.93 ms` | `1.50×` / `2.29×` |
-| W5a Mixed Churn CAS (32w) | `1,571.7/s` | `18.48 / 43.07 ms` | `2,251.2/s` | `13.78 / 29.19 ms` | `1.43×` / `1.48×` |
-| W5b Mixed Churn 20MB LIST (2w) | `45.8/s` | `40.35 / 73.41 ms` | `67.7/s` | `27.79 / 58.44 ms` | `1.48×` / `1.26×` |
-| W6a Watch Fanout Seq (500w×500p) | `67,238.9/s` | `7.19 / 18.58 ms` | `80,805.5/s` | `6.70 / 13.20 ms` | `1.20×` / `1.41×` |
-| W6b Watch Fanout Conc (1000w×16w) | `752,028.3/s` | `74.12 / 158.11 ms` | `999,820.8/s` | `17.47 / 34.12 ms` | `1.33×` / `4.63×` |
-
+| W1 Lease CAS (256B, 64w) | `3,388.8/s` (`[3647, 3389, 3092]`) | `17.83 / 35.26 ms` | `3,998.3/s` (`[3999, 3998, 3972]`) | `16.15 / 30.70 ms` | `1.18×` / `1.19×` / `1.15×` |
+| W2 Pod Put (20KB, 32w) | `1,059.6/s` (`[1060, 1061, 1042]`) | `23.60 / 89.46 ms` | `1,409.5/s` (`[1310, 1410, 1606]`) | `19.81 / 65.41 ms` | `1.33×` / `1.37×` / `1.37×` |
+| W3a Linear Get Leader (64w) | `88,012/s` (`[88k, 87k, 93k]`) | `0.66 / 1.77 ms` | `119,732/s` (`[108k, 120k, 123k]`) | `0.46 / 1.58 ms` | `1.36×` / `1.31×` / `1.11×` |
+| W3b Linear Get Follower (64w) | `83,182/s` (`[83k, 83k, 85k]`) | `0.71 / 1.80 ms` | `111,813/s` (`[112k, 113k, 112k]`) | `0.50 / 1.54 ms` | `1.34×` / `1.34×` / `1.17×` |
+| W4 10k-Key 20MB LIST (Idle) | `44.9/s` (`[39.9, 46.6, 44.9]`) | `20.05 / 24.26 ms` | `57.9/s` (`[57.9, 53.1, 62.2]`) | `15.11 / 16.97 ms` | `1.29×` / `1.33×` / `1.43×` |
+| W5a Mixed Churn CAS (32w) | `1,785.8/s` (`[1786, 1828, 1703]`) | `16.98 / 35.67 ms` | `2,104.2/s` (`[3212, 2104, 1928]`) | `15.29 / 24.33 ms` | `1.18×` / `1.36×` / `1.47×` |
+| W5b Mixed Churn 20MB LIST (2w) | `49.8/s` (`[49.8, 50.6, 47.3]`) | `37.94 / 66.41 ms` | `67.3/s` (`[85.2, 67.3, 61.1]`) | `29.25 / 48.49 ms` | `1.35×` / `1.44×` / `1.37×` |
+| W6a Watch Fanout Seq (500w×500p) | `64,360/s` (`[73k, 63k, 64k]`) | `6.87 / 22.58 ms` | `86,849/s` (`[87k, 87k, 77k]`) | `6.43 / 11.98 ms` | `1.35×` / `1.26×` / `1.89×` |
+| W6b Watch Fanout Conc (1000w×16w) | `807,185/s` (`[807k, 814k, 724k]`) | `75.45 / 146.09 ms` | `1,243,350/s` (`[1.78M, 1.18M, 1.24M]`) | `14.46 / 27.87 ms` | `1.54×` / `1.79×` / `5.24×` |
 ---
 
 ## 5. Verification Matrix (Initial Public Release)
@@ -209,7 +208,7 @@ Checks below passed on this tree (note: `internal/api`, `storage`, `mvcc`, and `
 For independent reviewers evaluating or extending this work, the following methodological limitations and open problems remain:
 
 1. **Single-host loopback hardware vs multi-AZ WAN**: All `n=3` A/B comparisons ran on one 8-core / 8 GiB Apple M3 laptop with shared APFS NVMe and loopback TCP. Host SSD/GC jitter caused run-to-run overlap on some workloads (e.g., `W5a`/`W5b` Round 1 dip, `W1` `0.81×` p99, `W3a` `0.74×` p99 in Run B). Multi-AZ WAN leader stability under 825 MB churn has not yet been re-verified on 3-AZ cloud VMs.
-2. **Bundled & pre-revert Run B**: Run B bundled `MarshalChunked`, `limit > 0` `liveSnap`, `16 MiB` Pebble memtable, and the subsequently reverted `1 MiB/4 MiB` server inbound window without individual ablation. A clean post-revert ablation isolating `MarshalChunked` vs `MemTableSize` is required for strict causal attribution.
+2. **Per-change ablation**: §4.4 provides a clean post-revert `n=3` alternating run on `f36df30` (beating `etcd v3.7.4` on 9/9 workloads across median ops/s, mean-of-ratios, p50, and p99); individual ablation separating `MarshalChunked`, `16 MiB` vs `64 MiB` Pebble `MemTableSize`, and `8 MiB` byte-budget compaction remains future work.
 3. **Remaining leader live-heap gap (`+54.69 MB` across separate runs)**: Isolated leader-only `pprof` (Entry 7) closed the `raft.MemoryStorage` retention leak (`33.57 -> 6.04 MB`, `-82%`), leaving `71.26 MB` post-GC `inuse_space` vs `16.57 MB` on a verified `etcd v3.7.4` leader in a separate run (`+54.69 MB` delta: `44.94 MB` directly attributed to `mvcc.(*writeBatch).put` live values, `+4.54 MB` larger `impl.mergeBytes` catch-up suffix, `4.04 MB` in `grpc/mem.(*sizedBufferPool).Get`, and `~1.2 MB` residual). Closing the largest remaining share (`44.94 MB`) requires either cold-value eviction from `mvcc.keyIndex.latest` (disk-read tradeoff) or lowering `GOMEMLIMIT`/`GOGC`.
 4. **Extended chaos & upstream conformance**: Pebble VFS power-loss (`pebble/vfs.NewStrictMem()` on Pebble MVCC state, with `raftWAL` on OS disk), single-register CAS/read linearizability across live leader failover, and upstream `k8s.io/apiserver@v0.37.0` `RunTestGuaranteedUpdate*` (5/5 suites, 13/13 subtests) are now verified; joint pluggable-FS WAL+Pebble power-loss, multi-key Jepsen/network-partition chaos (`dm-flakey`/iptables), and the upstream etcd robustness suite remain future work.
 5. **Baseline version delta**: Local A/B runs used Homebrew `etcd v3.7.4` rather than `v3.7.3` (same v3.7 bbolt/raft architecture, patch release difference).
