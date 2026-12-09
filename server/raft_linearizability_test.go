@@ -128,6 +128,22 @@ func TestRaftRealPebbleStrictVFSPowerLossRecovery(t *testing.T) {
 	strictFS.ResetToSyncedState()
 	strictFS.SetIgnoreSyncs(false)
 
+	// Prove the power cut actually wiped unsynced Pebble BatchNoSync state before WAL replay.
+	rawBe, err := storage.Open(storage.Config{Type: "pebble", Dir: "/pebble-n1", WALDir: walDir0, PebbleFS: strictFS})
+	if err != nil {
+		t.Fatalf("open power-cut pebble directly: %v", err)
+	}
+	var preReplayCount int
+	_ = rawBe.Scan([]byte("k/"), []byte("k0"), 0, func(_, _ []byte) bool {
+		preReplayCount++
+		return true
+	})
+	_ = rawBe.Close()
+	if preReplayCount >= numKeys {
+		t.Fatalf("expected strictFS.ResetToSyncedState to drop unsynced Pebble MVCC keys, but found %d >= %d", preReplayCount, numKeys)
+	}
+	t.Logf("power-cut Pebble retained %d/%d MVCC keys prior to raftWAL replay", preReplayCount, numKeys)
+
 	// Restart node 1 with the power-cut strictFS + synced on-disk raftWAL.
 	restarted, err := New(cfgs[0])
 	if err != nil {
