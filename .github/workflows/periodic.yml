@@ -1,0 +1,109 @@
+name: Periodic
+
+# Deep scheduled verification (SWE Book Ch. 23: move slow stress, perf non-regression,
+# full-repo lint debt tracking, and nightly CVE scans off presubmit onto periodics).
+on:
+  schedule:
+    - cron: "0 3 * * *" # Daily at 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: periodic-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  stress-race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install librocksdb-dev
+        run: sudo apt-get update && sudo apt-get install -y librocksdb-dev
+
+      - name: MVCC Differential, Compaction & ApplyBatch Stress (-race -count=10)
+        run: go test -race -count=10 -run 'TestMVCCDifferential|TestCompactPlanEqualsCompact|TestMVCCApplyBatchDecoupled|TestMVCCRestoreSnapshot|TestMVCCCompact' ./mvcc
+
+      - name: 3-Node Raft Failover Chaos & Snapshot Stress (-race -count=10)
+        run: go test -race -count=10 -run 'TestRaft3NodeLeaderFailoverChaosWithRangeStream|TestRaftSnapshotTransfer' ./server
+
+  perf-and-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install librocksdb-dev
+        run: sudo apt-get update && sudo apt-get install -y librocksdb-dev
+
+      - name: Run 65k-node Parity & Performance Non-Regression Gate
+        run: |
+          set -euo pipefail
+          bash autoresearch.sh | tee /tmp/autoresearch.out
+          grep -q '^METRIC parity_passed=34$' /tmp/autoresearch.out
+          grep -q '^METRIC backends_passed=5$' /tmp/autoresearch.out
+          python3 - /tmp/autoresearch.out <<'PY'
+          import sys
+          m = {}
+          for line in open(sys.argv[1]):
+              if line.startswith("METRIC "):
+                  k, v = line.strip().split(" ", 1)[1].split("=", 1)
+                  m[k] = float(v)
+          print("Parsed metrics:", m)
+          assert m["list_65k_ms"] < 200.0, f"list_65k_ms regression: {m['list_65k_ms']}ms >= 200ms"
+          assert m["alloc_mb"] < 100.0, f"alloc_mb regression: {m['alloc_mb']}MB >= 100MB"
+          PY
+
+      - name: Upload Benchmark Metrics Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoresearch-metrics-${{ github.run_id }}
+          path: /tmp/autoresearch.out
+          retention-days: 30
+
+  security-cve:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: govulncheck (pinned v1.1.4)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          CGO_ENABLED=0 govulncheck ./...
+
+  alert-on-failure:
+    needs: [stress-race, perf-and-parity, security-cve]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update periodic failure alert issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TITLE="Periodic CI failure on main"
+          EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "in:title \"${TITLE}\"" --json number --jq '.[0].number // empty')
+          BODY="Periodic verification failed on commit \`${{ github.sha }}\`.\nRun: ${RUN_URL}"
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "${{ github.repository }}" --body "$BODY"
+          else
+            gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body "$BODY"
+          fi

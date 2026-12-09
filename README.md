@@ -1,0 +1,39 @@
+# x-etcd
+
+`x-etcd` is an etcd v3 wire-compatible distributed key-value store designed for large-scale Kubernetes clusters (targeting 65k+ nodes and 20–100 KB objects) with pluggable storage engines (`pebble`, `badger`, `rocksdb`, `gcs`, `spanner`, `memory`), a dedicated CRC32C-framed Raft WAL, and in-tree zero-reflection API/client packages.
+
+## Highlights
+
+- **etcd v3 Wire Compatibility**: In-tree VTProtobuf API and P2C EWMA client (`internal/api/`, `internal/client/`) supporting KV, Watch, Lease, Auth, Cluster, Maintenance, `RangeStream`, `DistinctLeaseExpiryRevs`, adaptive Snappy compression, and KEP-4578 feature gates.
+- **Decoupled Consensus & Dedicated WAL (`server/raft.go`, `server/raft_wal.go`)**: `go.etcd.io/raft/v3` with non-blocking `applyQueue` + dedicated `applyLoop`, persist-aware group commit, priority peer heartbeats, lazy on-demand MVCC snapshots, and a 16 MiB preallocated CRC32C-framed Raft WAL (`walRecReady`, `walRecSnapshot` vs `walRecCompact`, contiguous-prefix GC, `verifyAllZeroTail`).
+- **Decoupled MVCC (`mvcc/store.go`)**: Revisioned B-tree with `writeMu -> mu` lock decoupling so concurrent `Range`/`RangeStream` readers do not block on `storage.Backend.Batch` I/O, plus single-pass 1 MiB pooled `RangeResponse.MarshalChunked`.
+- **Pluggable Storage Backends (`storage/`)**: Local LSM engines (`pebble`, `badger`, `rocksdb`) with Raft-mode `NoSyncBatcher` + sync-before-compact durability, plus cloud-native `spanner` and conditional-append `gcs` backends.
+
+## Quick Start
+
+```bash
+# Build server and benchmark tools
+go build ./cmd/x-etcd
+go build ./cmd/x-etcd-ab
+
+# Run a local single-node instance (Pebble)
+./x-etcd --backend=pebble --data-dir=/tmp/x-etcd-data --listen-client-urls=127.0.0.1:2379
+
+# Run race-free tests and 33-linter static analysis
+go test -race -count=1 ./internal/api/... ./storage/... ./mvcc/... ./cmd/... ./server/...
+golangci-lint run ./...
+```
+
+## Reproducible Benchmarks & Research Journal
+
+- **[Research & Engineering Journal (`docs/journal.md`)](docs/journal.md)**: Formal crash-durability invariants (`I1`–`I8`), chronological engineering log, empirical 3-node HA Raft A/B results vs upstream `etcd v3.7.4`, verification matrix, threats to validity, and open research questions.
+- **[Architecture Overview (`docs/architecture.md`)](docs/architecture.md)**: Subsystem summary and repository layout.
+- **Reproduce the 3-node HA Raft A/B suite** (requires upstream `etcd` in `PATH`):
+
+```bash
+ROUNDS=3 ETCD_BIN="$(command -v etcd)" ./benchmarking/run_ab_etcd.sh
+```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

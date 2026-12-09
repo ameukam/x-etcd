@@ -1,0 +1,24 @@
+[Unit]
+Description=x-etcd key-value store
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/x-etcd \
+  --name=main \
+  --listen-client-urls=127.0.0.1:2379 \
+  --listen-metrics-urls=127.0.0.1:2381 \
+  --backend=pebble \
+  --data-dir=/var/lib/x-etcd \
+  --quota-backend-bytes=8589934592 \
+  --max-request-bytes=16777216 \
+  --auto-compaction-mode=periodic \
+  --auto-compaction-retention=5m \
+  --auto-compaction-min-revisions=1000
+Restart=always
+RestartSec=1
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+x-etcd-data/
+*.prof
+*.test
+/x-etcd
+/x-etcd-bench
+/x-etcd-migrate

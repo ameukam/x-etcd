@@ -1,0 +1,26 @@
+# x-etcd Architecture & Observed Baselines
+
+`x-etcd` is an etcd v3 wire-compatible distributed key-value store designed for large Kubernetes clusters (65k+ nodes) with pluggable storage backends (`pebble`, `badger`, `rocksdb`, `gcs`, `spanner`, `memory`) and in-tree API/client packages (`internal/api/`, `internal/client/`).
+
+## Core Architecture
+- **MVCC (`mvcc/store.go`)**: Revisioned B-tree (`treeIndex`) with leader-follower group commit (`execWrite`), Raft batch apply (`ApplyBatch`), `writeMu -> mu` lock decoupling so concurrent `Range`/`RangeStream` readers do not block on `storage.Backend.Batch` I/O, and `limit > 0`-gated `liveSnapshot` caching for paginated `LIST`/`RangeStream` reads.
+- **Consensus (`server/raft.go`)**: `go.etcd.io/raft/v3` (`100 ms` heartbeat / `1000 ms` election defaults) with decoupled `runLoop` and `applyLoop` (non-blocking `applyQueue` + `proposeLoop` backpressure), persist-aware group commit, Snappy Raft batch compression (`0x03`), priority peer transport (`prioCh` for heartbeats/votes/readindex), coalesced `ReadIndex` waves, lazy on-demand MVCC snapshots (`raftStorage` returning `ErrSnapshotTemporarilyUnavailable`), and peer mTLS.
+- **Dedicated Raft WAL (`server/raft_wal.go`)**: Append-only, preallocated 16 MiB segmented WAL (`<data-dir|wal-dir>/raft-wal`) using atomic outer CRC32C-framed `walRecReady` records (`f.Truncate` + `WriteAt`), distinct `walRecSnapshot` (full log reset) vs `walRecCompact` (prefix trim), contiguous-prefix segment GC, and startup zero-tail integrity verification (`verifyAllZeroTail`).
+- **Wire Codec (`internal/api/wire/`, `internal/api/etcdserverpb/`)**: Zero-reflection VTProtobuf codec with single-pass `1 MiB` pooled `ChunkedWireMessage` (`(*RangeResponse).MarshalChunked`) to avoid monolithic `> 1 MiB` heap allocations during large `LIST` responses.
+- **Storage Backends (`storage/`)**:
+  - `pebble` / `badger` / `rocksdb`: Sync local LSM engines; `pebble` and `rocksdb` implement `NoSyncBatcher` (`BatchNoSync`) so Raft-mode MVCC apply avoids redundant fsyncs while preserving crash durability via synced Raft WAL replay and sync-before-compact ordering.
+  - `spanner`: Cloud Spanner KV backend with server-side compaction.
+  - `gcs`: Append-only conditional `.seg` WAL (`If(DoesNotExist)`) with 64-worker parallel `recover()` and automatic background `.ckpt` checkpointing (`--gcs-auto-checkpoint-segs=1000`).
+- **Kubernetes v1.37+ Features**: `RangeStream`, `DistinctLeaseExpiryRevs`, `AdaptiveCompression` (Snappy), `CorruptCheck` (CRC32C), persistent `NOSPACE`/`CORRUPT` alarms (`m/alarms`), and KEP-4578 feature gates.
+
+## Repository Layout
+- `cmd/x-etcd`, `cmd/x-etcd-bench`, `cmd/x-etcd-ab`: Server binary, 65k-node parity/performance harness, and reproducible W1–W6b etcd A/B workload client.
+- `mvcc/`, `server/`, `storage/`, `internal/`: Core packages.
+- `deploy/`: Systemd unit (`x-etcd.service`) and kOps cutover script (`cutover_xetcd.sh`).
+- `benchmarking/`: Reproducible 3-node A/B runner (`run_ab_etcd.sh`), 100 KB Pod benchmark (`bench_100kb_list.py`), and ClusterLoader2 overrides.
+- `hack/`: Local verification scripts (`verify-lint.sh`, `verify-test.sh`).
+- `dev/`: Local dev runner (`local-pebble.sh`).
+- `tools/`: Pinned dev/security tool installer (`install-dev-tools.sh`).
+
+## Research & Engineering Journal
+- `docs/journal.md`: Chronological engineering log, formal durability invariants, empirical A/B benchmarks against `etcd v3.7.4`, verification matrix, threats to validity, and open research questions for academic and community review.
