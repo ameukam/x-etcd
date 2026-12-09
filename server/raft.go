@@ -1598,9 +1598,9 @@ func (rn *raftNode) finishCompactLog(appliedIdx uint64, cs *raftpb.ConfState, by
 		}
 	}
 	// Always create and persist the lightweight metadata snapshot at appliedIdx so its
-	// ConfState matches appliedIdx 1:1 (upstream etcd invariant), preventing ConfChange
-	// replay divergence on restart while MemoryStorage.Compact(compactIdx) retains the
-	// trailing (compactIdx, appliedIdx] suffix in RAM for active followers.
+	// ConfState matches appliedIdx 1:1 on restart (preventing ConfChange replay divergence),
+	// while MemoryStorage.Compact(compactIdx) retains the trailing (compactIdx, appliedIdx]
+	// suffix in RAM for active followers.
 	snap, err := rn.storage.CreateSnapshot(appliedIdx, cs, nil)
 	if err != nil {
 		return

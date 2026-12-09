@@ -1202,6 +1202,19 @@ func TestRaftByteBudgetCompactionBoundsMemoryStorage(t *testing.T) {
 	if leader == nil {
 		t.Fatalf("no leader elected")
 	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		allSee := true
+		for _, s := range srvs {
+			if s.raft.leader.Load() != leader.cfg.MemberID {
+				allSee = false
+				break
+			}
+		}
+		if allSee {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	beforeChanges := make([]uint64, len(srvs))
 	for i, s := range srvs {
 		beforeChanges[i] = s.RaftLeaderChanges()
@@ -1425,5 +1438,140 @@ func TestRaftByteBudgetCompactionWithConfChangeInRetainedWindow(t *testing.T) {
 	cancel()
 	if err != nil || len(resp.Kvs) != 1 || len(resp.Kvs[0].Value) != 32<<10 {
 		t.Fatalf("restarted leader serializable Range k-025: err=%v kvs=%d", err, len(resp.Kvs))
+	}
+}
+
+// TestRaftByteBudgetCompactionStalledFollowerRecoversViaMsgSnap verifies that a stalled
+// follower lagging beyond 2*RaftCompactCatchUpEntries cannot pin leader MemoryStorage
+// above RaftCompactMaxBytes, and recovers cleanly via lazy MsgSnap upon restart.
+func TestRaftByteBudgetCompactionStalledFollowerRecoversViaMsgSnap(t *testing.T) {
+	origInterval := RaftCompactInterval
+	origMaxBytes := RaftCompactMaxBytes
+	origCatchUp := RaftCompactCatchUpEntries
+	RaftCompactInterval = 100000
+	RaftCompactMaxBytes = 256 << 10
+	RaftCompactCatchUpEntries = 8 // caps active follower lag at 16 entries
+	defer func() {
+		RaftCompactInterval = origInterval
+		RaftCompactMaxBytes = origMaxBytes
+		RaftCompactCatchUpEntries = origCatchUp
+	}()
+
+	peers := make([]Peer, 3)
+	for i := range 3 {
+		peers[i] = Peer{
+			ID:       uint64(i + 1),
+			Name:     fmt.Sprintf("stalled-n%d", i+1),
+			PeerAddr: freeLocalPeerAddr(t),
+		}
+	}
+	dirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+	cfgs := make([]Config, 3)
+	for i := range 3 {
+		cfgs[i] = Config{
+			Name:                  peers[i].Name,
+			ListenAddr:            "127.0.0.1:0",
+			PeerAddr:              peers[i].PeerAddr,
+			InitialCluster:        peers,
+			ClusterID:             406,
+			MemberID:              peers[i].ID,
+			Backend:               storage.Config{Type: "pebble", Dir: dirs[i]},
+			RaftHeartbeatInterval: 40 * time.Millisecond,
+			RaftElectionTimeout:   400 * time.Millisecond,
+		}
+	}
+	srvs, err := StartCluster(cfgs)
+	if err != nil {
+		t.Fatalf("StartCluster: %v", err)
+	}
+	stopped := make([]bool, 3)
+	defer func() {
+		for i, s := range srvs {
+			if !stopped[i] && s != nil {
+				_ = s.Stop()
+			}
+		}
+	}()
+
+	leaderIdx := -1
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && leaderIdx < 0; {
+		for i, s := range srvs {
+			if s.raft != nil && s.raft.leader.Load() == s.cfg.MemberID {
+				leaderIdx = i
+				break
+			}
+		}
+		if leaderIdx < 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if leaderIdx < 0 {
+		t.Fatalf("no leader elected")
+	}
+	leader := srvs[leaderIdx]
+	followerIdx := (leaderIdx + 1) % 3
+
+	// Stop one follower so its Progress.Match freezes while the 2-node quorum keeps writing.
+	followerStoppedIdx := srvs[followerIdx].raft.appliedIndex.Load()
+	_ = srvs[followerIdx].Stop()
+	stopped[followerIdx] = true
+
+	// Write 32 sequential 32 KiB incompressible payloads (~1 MiB >> 256 KiB and > 2*8=16 lag).
+	payload := make([]byte, 32<<10)
+	_, _ = rand.Read(payload)
+	for i := range 32 {
+		payload[0] = byte(i)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if _, err := leader.Put(ctx, &pb.PutRequest{
+			Key:   []byte(fmt.Sprintf("/stalled/k-%03d", i)),
+			Value: append([]byte(nil), payload...),
+		}); err != nil {
+			cancel()
+			t.Fatalf("Put %d: %v", i, err)
+		}
+		cancel()
+	}
+
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if leader.raft.compactedIndex.Load() > followerStoppedIdx && !leader.raft.compacting.Load() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	compIdx := leader.raft.compactedIndex.Load()
+	snapIdx := leader.raft.snapshotIndex.Load()
+	memBytes := leader.raft.storage.memBytes.Load()
+	t.Logf("followerStoppedIdx=%d compIdx=%d snapIdx=%d memBytes=%d", followerStoppedIdx, compIdx, snapIdx, memBytes)
+	if compIdx <= followerStoppedIdx {
+		t.Fatalf("expected leader byte-budget compaction past stalled follower idx %d (compIdx=%d, snapIdx=%d, memBytes=%d)", followerStoppedIdx, compIdx, snapIdx, memBytes)
+	}
+	if memBytes >= 512<<10 {
+		t.Fatalf("stalled follower pinned leader raftStorage memBytes=%d (>= 512 KiB)", memBytes)
+	}
+
+	// Restart the stalled follower and verify it catches up via lazy MsgSnap with exact data.
+	restarted, err := New(cfgs[followerIdx])
+	if err != nil {
+		t.Fatalf("restart follower: %v", err)
+	}
+	if err := restarted.Start(); err != nil {
+		_ = restarted.Stop()
+		t.Fatalf("start restarted follower: %v", err)
+	}
+	defer restarted.Stop()
+
+	var caughtUp bool
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resp, rerr := restarted.Range(ctx, &pb.RangeRequest{Key: []byte("/stalled/k-031"), Serializable: true})
+		cancel()
+		if rerr == nil && len(resp.Kvs) == 1 && len(resp.Kvs[0].Value) == 32<<10 && restarted.RaftSnapshotsApplied() > 0 {
+			caughtUp = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !caughtUp {
+		t.Fatalf("restarted follower failed to catch up via MsgSnap to /stalled/k-031 (snaps=%d)", restarted.RaftSnapshotsApplied())
 	}
 }
