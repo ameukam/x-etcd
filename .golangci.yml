@@ -1,0 +1,126 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: none
+  enable:
+    # Reliability, concurrency & error safety (13)
+    - govet
+    - staticcheck
+    - errcheck
+    - errorlint
+    - nilerr
+    - nilnesserr
+    - bodyclose
+    - contextcheck
+    - fatcontext
+    - durationcheck
+    - exhaustive
+    - copyloopvar
+    - gocheckcompilerdirectives
+    - noctx
+    - containedctx
+    - recvcheck
+    - errname
+    - depguard
+    # Performance & zero-alloc hot paths (6)
+    - gocritic
+    - prealloc
+    - makezero
+    - perfsprint
+    - mirror
+    - unconvert
+    # Non-regression, security & test hygiene (9)
+    - gosec
+    - ineffassign
+    - unused
+    - unparam
+    - nolintlint
+    - usetesting
+    - thelper
+    - tparallel
+    - bidichk
+
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment # noisy struct-padding reorders; optimize hot structs via benchmarks
+        - shadow         # high effective FP rate on idiomatic `if err := ...`
+    staticcheck:
+      checks:
+        - all
+        - -ST1000 # package comment style nit
+        - -ST1003 # protobuf/etcd wire naming (Id/Url/Kv)
+        - -ST1023 # explicit type on var decl style nit
+        - -QF*    # pure quick-fix style suggestions (>50% effective FP in triage)
+    depguard:
+      rules:
+        no-legacy-rand:
+          deny:
+            - pkg: "math/rand$"
+              desc: "use math/rand/v2 (or crypto/rand for security-sensitive randomness)"
+    errcheck:
+      check-type-assertions: false
+      check-blank: false
+    exhaustive:
+      default-signifies-exhaustive: true
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - performance
+      disabled-checks:
+        - hugeParam     # protobuf structs passed by pointer; value structs intentional
+        - ifElseChain   # style preference
+        - appendCombine # style preference
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    gosec:
+      excludes:
+        - G115 # integer overflow conversions in wire/rev encoding audited separately
+        - G304 # file path from config/flag (data-dir, cert-file) is intentional
+        - G404 # math/rand/v2 used for non-crypto jitter/tests
+
+  exclusions:
+    generated: lax
+    presets:
+      - std-error-handling
+    rules:
+      - path: (_test\.go|testenv\.go)
+        linters:
+          - errcheck
+          - gosec
+          - prealloc
+          - perfsprint
+          - contextcheck
+          - unparam
+          - noctx
+      - path: internal/api/
+        linters:
+          - errcheck
+          - staticcheck
+          - gocritic
+          - gosec
+          - unconvert
+          - perfsprint
+          - prealloc
+          - exhaustive
+      - path: cmd/x-etcd-bench/
+        linters:
+          - gosec
+          - errcheck
+          - prealloc
+          - perfsprint
+          - errorlint
+          - noctx
+      - path: storage/rocksdb\.go
+        linters:
+          - gocritic # cgo macro expansions trigger false-positive dupSubExpr
+
+formatters:
+  enable:
+    - gofmt

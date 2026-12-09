@@ -1,0 +1,77 @@
+name: Presubmit
+
+# Fast, hermetic, low-flake blocking gate on PRs and pushes to main
+# (SWE Book Ch. 20 & Ch. 23: shift left on new issues; keep presubmit fast and deterministic).
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: presubmit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install librocksdb-dev (cgo)
+        run: sudo apt-get update && sudo apt-get install -y librocksdb-dev
+
+      - name: Check go.mod tidy
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: golangci-lint (full repo, 0-issue baseline)
+        uses: golangci/golangci-lint-action@9fae48acfc02a90574d7c304a1758ef9895495fa # v7
+        with:
+          version: v2.15.0
+
+      - name: go vet
+        run: go vet ./...
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install librocksdb-dev (cgo -race)
+        run: sudo apt-get update && sudo apt-get install -y librocksdb-dev
+
+      - name: Unit & Integration Tests (-race -shuffle=on)
+        run: go test -race -shuffle=on -count=1 ./...
+
+      - name: MVCC Differential & ApplyBatch Gate (-race)
+        run: go test -race -count=1 -run 'TestMVCCDifferential|TestCompactPlanEqualsCompact|TestMVCCApplyBatchDecoupled' ./mvcc
+
+  cross-build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Static Linux build (${{ matrix.goarch }})
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} go build ./cmd/x-etcd
