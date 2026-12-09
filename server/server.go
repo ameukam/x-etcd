@@ -66,6 +66,8 @@ type Config struct {
 	// Raft timing overrides (0 uses etcd-compatible defaults: 100ms heartbeat, 1000ms election).
 	RaftHeartbeatInterval time.Duration
 	RaftElectionTimeout   time.Duration
+	// EnablePprof registers /debug/pprof/* handlers on the metrics HTTP server (default false).
+	EnablePprof bool
 }
 
 // Peer describes a cluster member for multi-node startup.

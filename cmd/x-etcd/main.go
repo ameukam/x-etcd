@@ -58,6 +58,7 @@ func main() {
 		insecurePeer    = flag.Bool("insecure-peer", false, "allow plaintext Raft peer traffic in multi-node clusters")
 		heartbeatMs     = flag.Int("heartbeat-interval", 100, "Raft heartbeat interval in milliseconds")
 		electionMs      = flag.Int("election-timeout", 1000, "Raft election timeout in milliseconds")
+		enablePprof     = flag.Bool("enable-pprof", false, "enable /debug/pprof/* handlers on the metrics HTTP server")
 		storagePools    multiStringFlag
 	)
 	flag.Var(&storagePools, "storage-pool", "repeatable KEP-6546 storage pool spec: name=listenAddr=backend=dir")
@@ -120,6 +121,7 @@ func main() {
 		AutoCompactionRetention:    *autoCompactRet,
 		AutoCompactionMinRevisions: *autoCompactMin,
 		RaftHeartbeatInterval:      time.Duration(*heartbeatMs) * time.Millisecond,
+		EnablePprof:                *enablePprof,
 		RaftElectionTimeout:        time.Duration(*electionMs) * time.Millisecond,
 		Backend: storage.Config{
 			Type:                  *backend,

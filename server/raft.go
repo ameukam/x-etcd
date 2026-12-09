@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"path/filepath"
 	"sort"
@@ -39,6 +40,14 @@ var (
 
 // RaftCompactInterval controls how many applied entries trigger metadata-only Raft log compaction.
 var RaftCompactInterval uint64 = 10000
+
+// RaftCompactMaxBytes triggers metadata-only Raft log compaction when retained
+// entry payload bytes in raft.MemoryStorage reach this budget (0 disables).
+var RaftCompactMaxBytes int64 = 8 << 20
+
+// RaftCompactCatchUpEntries is the preferred trailing entry window retained on
+// byte-budget compactions (bounded by RaftCompactMaxBytes) so followers stay on MsgApp.
+var RaftCompactCatchUpEntries uint64 = 256
 
 func raftEntryKey(index uint64) []byte {
 	var b [4 + 8]byte
@@ -143,11 +152,101 @@ type applyJob struct {
 // demand only when a lagging follower actually requires MsgSnap.
 type raftStorage struct {
 	*raft.MemoryStorage
+	memBytes atomic.Int64
 	snapMu   sync.Mutex
 	fullSnap *raftpb.Snapshot
 	onNeed   func()
 }
 
+func (rs *raftStorage) initMemBytes() {
+	firstIdx, err1 := rs.FirstIndex()
+	lastIdx, err2 := rs.LastIndex()
+	if err1 != nil || err2 != nil || lastIdx < firstIdx {
+		rs.memBytes.Store(0)
+		return
+	}
+	ents, err := rs.Entries(firstIdx, lastIdx+1, math.MaxUint64)
+	if err != nil {
+		rs.memBytes.Store(0)
+		return
+	}
+	var total int64
+	for _, e := range ents {
+		total += int64(len(e.Data))
+	}
+	rs.memBytes.Store(total)
+}
+
+func (rs *raftStorage) Append(entries []*raftpb.Entry) error {
+	if err := rs.MemoryStorage.Append(entries); err != nil {
+		return err
+	}
+	var added int64
+	for _, e := range entries {
+		added += int64(len(e.Data))
+	}
+	if added > 0 {
+		rs.memBytes.Add(added)
+	}
+	return nil
+}
+
+func (rs *raftStorage) ApplySnapshot(snap *raftpb.Snapshot) error {
+	if err := rs.MemoryStorage.ApplySnapshot(snap); err != nil {
+		return err
+	}
+	rs.memBytes.Store(0)
+	return nil
+}
+
+func (rs *raftStorage) Compact(compactIndex uint64) error {
+	var compacted int64
+	if firstIdx, err := rs.FirstIndex(); err == nil && compactIndex >= firstIdx {
+		if ents, eerr := rs.Entries(firstIdx, compactIndex+1, math.MaxUint64); eerr == nil {
+			for _, e := range ents {
+				compacted += int64(len(e.Data))
+			}
+		}
+	}
+	if err := rs.MemoryStorage.Compact(compactIndex); err != nil {
+		return err
+	}
+	if compacted > 0 {
+		if rs.memBytes.Add(-compacted) < 0 {
+			for {
+				cur := rs.memBytes.Load()
+				if cur >= 0 || rs.memBytes.CompareAndSwap(cur, 0) {
+					break
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// byteBudgetCompactIndex returns the highest log index <= maxIdx that can be compacted
+// while retaining a trailing suffix of retainBytes (or up to retainEntries within maxBudget).
+// Returns 0 when nothing exceeds the retention budget.
+func (rs *raftStorage) byteBudgetCompactIndex(maxIdx uint64, retainBytes, maxBudget int64, retainEntries uint64) uint64 {
+	firstIdx, err := rs.FirstIndex()
+	if err != nil || maxIdx < firstIdx {
+		return 0
+	}
+	ents, err := rs.Entries(firstIdx, maxIdx+1, math.MaxUint64)
+	if err != nil || len(ents) == 0 {
+		return 0
+	}
+	var keptBytes int64
+	var keptEntries uint64
+	for i := len(ents) - 1; i >= 0; i-- {
+		keptBytes += int64(len(ents[i].Data))
+		keptEntries++
+		if keptBytes > retainBytes && (keptEntries > retainEntries || keptBytes > maxBudget) {
+			return ents[i].GetIndex()
+		}
+	}
+	return 0
+}
 func (rs *raftStorage) Snapshot() (*raftpb.Snapshot, error) {
 	metaSnap, err := rs.MemoryStorage.Snapshot()
 	if err != nil {
@@ -196,42 +295,44 @@ type raftNode struct {
 	readWaiters  map[string]chan uint64
 	applyWaiters []applyWaiter
 
-	readBatchMu      sync.Mutex
-	readInFlight     bool
-	readNextBatch    *readBatch
-	propCh           chan propReq
-	propPeak         atomic.Int32
-	persisting       atomic.Bool
-	persistDoneCh    chan struct{}
-	applyMu          sync.Mutex
-	applyQueue       []applyJob
-	applyWake        chan struct{}
-	applyDrain       chan struct{}
-	applyPending     atomic.Int64
-	snapReqCh        chan struct{}
-	applyFatalCh     chan struct{}
-	reqSeq           atomic.Uint64
-	leader           atomic.Uint64
-	term             atomic.Uint64
-	savedTerm        uint64
-	savedVote        uint64
-	appliedIndex     atomic.Uint64
-	appliedTerm      atomic.Uint64
-	confState        *raftpb.ConfState
-	snapMu           sync.Mutex
-	snapshotIndex    atomic.Uint64
-	snapshotsApplied atomic.Uint64
-	compacting       atomic.Bool
-	buildingSnap     atomic.Bool
-	leaderChanges    atomic.Uint64
-	proposalsFailed  atomic.Uint64
-	walFsyncCount    atomic.Uint64
-	walFsyncNanos    atomic.Uint64
-	stopCh           chan struct{}
-	stopCtx          context.Context //nolint:containedctx // node lifecycle context canceled by stopCancel on Stop()
-	stopCancel       context.CancelFunc
-	stopped          atomic.Bool
-	wg               sync.WaitGroup
+	readBatchMu        sync.Mutex
+	readInFlight       bool
+	readNextBatch      *readBatch
+	propCh             chan propReq
+	propPeak           atomic.Int32
+	persisting         atomic.Bool
+	persistDoneCh      chan struct{}
+	applyMu            sync.Mutex
+	applyQueue         []applyJob
+	applyWake          chan struct{}
+	applyDrain         chan struct{}
+	applyPending       atomic.Int64
+	snapReqCh          chan struct{}
+	applyFatalCh       chan struct{}
+	reqSeq             atomic.Uint64
+	leader             atomic.Uint64
+	term               atomic.Uint64
+	savedTerm          uint64
+	savedVote          uint64
+	appliedIndex       atomic.Uint64
+	appliedTerm        atomic.Uint64
+	confState          *raftpb.ConfState
+	snapMu             sync.Mutex
+	snapshotIndex      atomic.Uint64
+	compactedIndex     atomic.Uint64
+	lastByteCompactIdx atomic.Uint64
+	snapshotsApplied   atomic.Uint64
+	compacting         atomic.Bool
+	buildingSnap       atomic.Bool
+	leaderChanges      atomic.Uint64
+	proposalsFailed    atomic.Uint64
+	walFsyncCount      atomic.Uint64
+	walFsyncNanos      atomic.Uint64
+	stopCh             chan struct{}
+	stopCtx            context.Context //nolint:containedctx // node lifecycle context canceled by stopCancel on Stop()
+	stopCancel         context.CancelFunc
+	stopped            atomic.Bool
+	wg                 sync.WaitGroup
 }
 
 type applyWaiter struct {
@@ -464,6 +565,7 @@ func newRaftNode(s *Server, cfg Config) (*raftNode, error) {
 			}
 		},
 	}
+	rs.initMemBytes()
 	rc := &raft.Config{
 		ID:                        cfg.MemberID,
 		ElectionTick:              elecTicks,
@@ -511,6 +613,7 @@ func newRaftNode(s *Server, cfg Config) (*raftNode, error) {
 	}
 	if snap, err := ms.Snapshot(); err == nil && snap != nil && snap.Metadata != nil {
 		rn.snapshotIndex.Store(snap.Metadata.GetIndex())
+		rn.compactedIndex.Store(snap.Metadata.GetIndex())
 		if snap.Metadata.ConfState != nil {
 			rn.confState = proto.Clone(snap.Metadata.ConfState).(*raftpb.ConfState)
 		}
@@ -1347,6 +1450,7 @@ func (rn *raftNode) applySnapshot(snap *raftpb.Snapshot) bool {
 		_ = rn.wal.Compact(metaOnly, snapIdx)
 	}
 	rn.snapshotIndex.Store(snapIdx)
+	rn.compactedIndex.Store(snapIdx)
 	rn.snapshotsApplied.Add(1)
 	if snap.Metadata.ConfState != nil {
 		rn.confState = proto.Clone(snap.Metadata.ConfState).(*raftpb.ConfState)
@@ -1425,7 +1529,21 @@ func (rn *raftNode) startFullSnapshotBuild() {
 }
 
 func (rn *raftNode) maybeCompactLog(appliedIdx uint64) {
-	if rn.storage == nil || RaftCompactInterval == 0 || appliedIdx <= rn.snapshotIndex.Load()+RaftCompactInterval {
+	if rn.storage == nil {
+		return
+	}
+	snapIdx := rn.snapshotIndex.Load()
+	var byteBudget bool
+	switch {
+	case RaftCompactInterval > 0 && appliedIdx > snapIdx+RaftCompactInterval:
+		byteBudget = false
+	case RaftCompactMaxBytes > 0 && rn.storage.memBytes.Load() >= RaftCompactMaxBytes:
+		backoff := max(RaftCompactCatchUpEntries/4, 1)
+		if last := rn.lastByteCompactIdx.Load(); last > 0 && appliedIdx < last+backoff {
+			return
+		}
+		byteBudget = true
+	default:
 		return
 	}
 	if !rn.compacting.CompareAndSwap(false, true) {
@@ -1439,18 +1557,50 @@ func (rn *raftNode) maybeCompactLog(appliedIdx uint64) {
 	go func() {
 		defer rn.wg.Done()
 		defer rn.compacting.Store(false)
-		rn.finishCompactLog(appliedIdx, cs)
+		rn.finishCompactLog(appliedIdx, cs, byteBudget)
 	}()
 }
 
-func (rn *raftNode) finishCompactLog(appliedIdx uint64, cs *raftpb.ConfState) {
+func (rn *raftNode) finishCompactLog(appliedIdx uint64, cs *raftpb.ConfState, byteBudget bool) {
 	rn.snapMu.Lock()
 	defer rn.snapMu.Unlock()
-	if rn.stopped.Load() || appliedIdx <= rn.snapshotIndex.Load() {
+	snapIdx := rn.snapshotIndex.Load()
+	compIdx := rn.compactedIndex.Load()
+	if rn.stopped.Load() || appliedIdx <= snapIdx {
 		return
 	}
-	// Persist only lightweight snapshot metadata (~60B); full MVCC snapshot is generated lazily
-	// on demand by raftStorage.Snapshot() only if a lagging follower requires MsgSnap.
+	compactIdx := appliedIdx
+	if byteBudget {
+		rn.lastByteCompactIdx.Store(appliedIdx)
+		maxBudget := RaftCompactMaxBytes
+		retainBytes := maxBudget / 2
+		compactIdx = rn.storage.byteBudgetCompactIndex(appliedIdx, retainBytes, maxBudget, RaftCompactCatchUpEntries)
+		if compactIdx <= compIdx {
+			return
+		}
+		// On the leader, avoid compacting past an active follower's Match when that follower
+		// is within 2*RaftCompactCatchUpEntries of appliedIdx; farther-behind or dead peers
+		// are excluded so they cannot pin unbounded Raft log memory.
+		maxFollowerLag := 2 * RaftCompactCatchUpEntries
+		if maxFollowerLag > 0 && rn.leader.Load() == rn.id && !rn.stopped.Load() {
+			st := rn.node.Status()
+			for id, pr := range st.Progress {
+				if id == rn.id || pr.Match == 0 || pr.Match >= compactIdx {
+					continue
+				}
+				if appliedIdx-pr.Match <= maxFollowerLag {
+					compactIdx = pr.Match
+				}
+			}
+		}
+		if compactIdx <= compIdx {
+			return
+		}
+	}
+	// Always create and persist the lightweight metadata snapshot at appliedIdx so its
+	// ConfState matches appliedIdx 1:1 (upstream etcd invariant), preventing ConfChange
+	// replay divergence on restart while MemoryStorage.Compact(compactIdx) retains the
+	// trailing (compactIdx, appliedIdx] suffix in RAM for active followers.
 	snap, err := rn.storage.CreateSnapshot(appliedIdx, cs, nil)
 	if err != nil {
 		return
@@ -1481,7 +1631,11 @@ func (rn *raftNode) finishCompactLog(appliedIdx uint64, cs *raftpb.ConfState) {
 			return
 		}
 	}
-	_ = rn.storage.Compact(appliedIdx)
+	if compactIdx > compIdx {
+		if err := rn.storage.Compact(compactIdx); err == nil {
+			rn.compactedIndex.Store(compactIdx)
+		}
+	}
 	rn.snapshotIndex.Store(appliedIdx)
 }
 

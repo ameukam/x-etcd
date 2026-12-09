@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1138,5 +1139,291 @@ func TestRaftWALZeroHoleBeforeLaterRecordFailsLoudly(t *testing.T) {
 	if w2, _, rerr := openRaftWAL(dir); rerr == nil {
 		_ = w2.Close()
 		t.Fatalf("expected openRaftWAL to fail loudly on zeroed middle record before valid record #3")
+	}
+}
+
+func TestRaftByteBudgetCompactionBoundsMemoryStorage(t *testing.T) {
+	origInterval := RaftCompactInterval
+	origMaxBytes := RaftCompactMaxBytes
+	origCatchUp := RaftCompactCatchUpEntries
+	RaftCompactInterval = 100000 // ensure entry-count trigger cannot fire
+	RaftCompactMaxBytes = 256 << 10
+	RaftCompactCatchUpEntries = 8
+	defer func() {
+		RaftCompactInterval = origInterval
+		RaftCompactMaxBytes = origMaxBytes
+		RaftCompactCatchUpEntries = origCatchUp
+	}()
+
+	peers := make([]Peer, 3)
+	for i := range 3 {
+		peers[i] = Peer{
+			ID:       uint64(i + 1),
+			Name:     fmt.Sprintf("bytebudget-n%d", i+1),
+			PeerAddr: freeLocalPeerAddr(t),
+		}
+	}
+	cfgs := make([]Config, 3)
+	for i := range 3 {
+		cfgs[i] = Config{
+			Name:                  peers[i].Name,
+			ListenAddr:            "127.0.0.1:0",
+			PeerAddr:              peers[i].PeerAddr,
+			InitialCluster:        peers,
+			ClusterID:             404,
+			MemberID:              peers[i].ID,
+			Backend:               storage.Config{Type: "pebble", Dir: t.TempDir()},
+			RaftHeartbeatInterval: 40 * time.Millisecond,
+			RaftElectionTimeout:   400 * time.Millisecond,
+		}
+	}
+	srvs, err := StartCluster(cfgs)
+	if err != nil {
+		t.Fatalf("StartCluster: %v", err)
+	}
+	defer func() {
+		for _, s := range srvs {
+			_ = s.Stop()
+		}
+	}()
+
+	var leader *Server
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && leader == nil; {
+		for _, s := range srvs {
+			if s.raft != nil && s.raft.leader.Load() == s.cfg.MemberID {
+				leader = s
+				break
+			}
+		}
+		if leader == nil {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if leader == nil {
+		t.Fatalf("no leader elected")
+	}
+	beforeChanges := make([]uint64, len(srvs))
+	for i, s := range srvs {
+		beforeChanges[i] = s.RaftLeaderChanges()
+	}
+
+	// Write 40 sequential 32 KiB truly incompressible payloads (~1.28 MiB >> 256 KiB budget).
+	payload := make([]byte, 32<<10)
+	_, _ = rand.Read(payload)
+	for i := range 40 {
+		payload[0] = byte(i)
+		payload[1] = byte(i >> 8)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if _, err := leader.Put(ctx, &pb.PutRequest{
+			Key:   []byte(fmt.Sprintf("/byte-budget/k-%03d", i)),
+			Value: append([]byte(nil), payload...),
+		}); err != nil {
+			cancel()
+			t.Fatalf("Put %d: %v", i, err)
+		}
+		cancel()
+	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if leader.raft.snapshotIndex.Load() > 0 && !leader.raft.compacting.Load() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	snapIdx := leader.raft.snapshotIndex.Load()
+	if snapIdx == 0 {
+		t.Fatalf("expected byte-budget compaction to fire (snapshotIndex=0, memBytes=%d)", leader.raft.storage.memBytes.Load())
+	}
+	memBytes := leader.raft.storage.memBytes.Load()
+	if memBytes >= 512<<10 {
+		t.Fatalf("expected raftStorage memBytes to stay bounded after compaction, got %d bytes", memBytes)
+	}
+	// Verify all 3 nodes stayed stable and serve the last key accurately.
+	for i, s := range srvs {
+		if lc := s.RaftLeaderChanges(); lc != beforeChanges[i] {
+			t.Fatalf("node %d had spurious leader change during byte-budget compaction: before=%d after=%d", i+1, beforeChanges[i], lc)
+		}
+		if snaps := s.RaftSnapshotsApplied(); snaps != 0 {
+			t.Fatalf("node %d received %d unexpected MsgSnap transfers during byte-budget compaction", i+1, snaps)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		resp, err := s.Range(ctx, &pb.RangeRequest{Key: []byte("/byte-budget/k-039")})
+		cancel()
+		if err != nil || len(resp.Kvs) != 1 || len(resp.Kvs[0].Value) != 32<<10 {
+			t.Fatalf("node %d Range k-039: err=%v kvs=%d", i+1, err, len(resp.Kvs))
+		}
+	}
+}
+
+// TestRaftByteBudgetCompactionWithConfChangeInRetainedWindow verifies that when a
+// ConfChange occurs inside the retained (compactedIndex, appliedIndex] suffix during
+// byte-budget compaction, the persisted snapshot carries the ConfState at appliedIdx
+// and restarting from WAL+Pebble restores membership cleanly without replaying or diverging.
+func TestRaftByteBudgetCompactionWithConfChangeInRetainedWindow(t *testing.T) {
+	origInterval := RaftCompactInterval
+	origMaxBytes := RaftCompactMaxBytes
+	origCatchUp := RaftCompactCatchUpEntries
+	RaftCompactInterval = 100000
+	RaftCompactMaxBytes = 512 << 10
+	RaftCompactCatchUpEntries = 12
+	defer func() {
+		RaftCompactInterval = origInterval
+		RaftCompactMaxBytes = origMaxBytes
+		RaftCompactCatchUpEntries = origCatchUp
+	}()
+
+	peers := make([]Peer, 3)
+	for i := range 3 {
+		peers[i] = Peer{
+			ID:       uint64(i + 1),
+			Name:     fmt.Sprintf("ccwin-n%d", i+1),
+			PeerAddr: freeLocalPeerAddr(t),
+		}
+	}
+	dirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+	cfgs := make([]Config, 3)
+	for i := range 3 {
+		cfgs[i] = Config{
+			Name:                  peers[i].Name,
+			ListenAddr:            "127.0.0.1:0",
+			PeerAddr:              peers[i].PeerAddr,
+			InitialCluster:        peers,
+			ClusterID:             405,
+			MemberID:              peers[i].ID,
+			Backend:               storage.Config{Type: "pebble", Dir: dirs[i]},
+			RaftHeartbeatInterval: 40 * time.Millisecond,
+			RaftElectionTimeout:   400 * time.Millisecond,
+		}
+	}
+	srvs, err := StartCluster(cfgs)
+	if err != nil {
+		t.Fatalf("StartCluster: %v", err)
+	}
+	stopped := make([]bool, 3)
+	defer func() {
+		for i, s := range srvs {
+			if !stopped[i] && s != nil {
+				_ = s.Stop()
+			}
+		}
+	}()
+
+	leaderIdx := -1
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && leaderIdx < 0; {
+		for i, s := range srvs {
+			if s.raft != nil && s.raft.leader.Load() == s.cfg.MemberID {
+				leaderIdx = i
+				break
+			}
+		}
+		if leaderIdx < 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if leaderIdx < 0 {
+		t.Fatalf("no leader elected")
+	}
+	leader := srvs[leaderIdx]
+
+	payload := make([]byte, 32<<10)
+	_, _ = rand.Read(payload)
+	// Write 10 payloads (~320 KiB < 512 KiB) so no byte-budget compaction fires before MemberAdd.
+	for i := range 10 {
+		payload[0] = byte(i)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if _, err := leader.Put(ctx, &pb.PutRequest{
+			Key:   []byte(fmt.Sprintf("/ccwin/k-%03d", i)),
+			Value: append([]byte(nil), payload...),
+		}); err != nil {
+			cancel()
+			t.Fatalf("Put %d: %v", i, err)
+		}
+		cancel()
+	}
+	ccCtx, ccCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	addResp, err := leader.MemberAdd(ccCtx, &pb.MemberAddRequest{
+		PeerURLs:  []string{freeLocalPeerAddr(t)},
+		IsLearner: true,
+	})
+	ccCancel()
+	if err != nil {
+		t.Fatalf("MemberAdd learner: %v", err)
+	}
+	learnerID := addResp.Member.ID
+	ccIdx := leader.raft.appliedIndex.Load()
+	// Write 8 more payloads (~256 KiB -> total ~576 KiB > 512 KiB) so compaction fires with
+	// ccIdx strictly inside the retained (compIdx, snapIdx] suffix.
+	for i := 10; i < 18; i++ {
+		payload[0] = byte(i)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if _, err := leader.Put(ctx, &pb.PutRequest{
+			Key:   []byte(fmt.Sprintf("/ccwin/k-%03d", i)),
+			Value: append([]byte(nil), payload...),
+		}); err != nil {
+			cancel()
+			t.Fatalf("Put %d: %v", i, err)
+		}
+		cancel()
+	}
+
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if leader.raft.compactedIndex.Load() > 0 && !leader.raft.compacting.Load() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	snapIdx := leader.raft.snapshotIndex.Load()
+	compIdx := leader.raft.compactedIndex.Load()
+	if compIdx == 0 || !(compIdx < ccIdx && ccIdx <= snapIdx) {
+		t.Fatalf("expected ConfChange index %d strictly inside retained window (%d, %d]", ccIdx, compIdx, snapIdx)
+	}
+
+	// Directly inspect persisted r/snap: its Metadata.Index MUST be >= ccIdx (not compIdx < ccIdx)
+	// so ConfState matches the snapshot index 1:1 on restart.
+	rawSnap, ok, err := leader.backend.Get(keyRaftSnapshot)
+	if err != nil || !ok {
+		t.Fatalf("backend.Get(r/snap): ok=%v err=%v", ok, err)
+	}
+	var persistedSnap raftpb.Snapshot
+	if err := proto.Unmarshal(rawSnap, &persistedSnap); err != nil {
+		t.Fatalf("unmarshal r/snap: %v", err)
+	}
+	if persistedSnap.Metadata.GetIndex() < ccIdx {
+		t.Fatalf("persisted r/snap Metadata.Index=%d < ConfChange index=%d (ConfState from future!)", persistedSnap.Metadata.GetIndex(), ccIdx)
+	}
+	snapHasLearner := false
+	for _, lid := range persistedSnap.Metadata.GetConfState().GetLearners() {
+		if lid == learnerID {
+			snapHasLearner = true
+			break
+		}
+	}
+	if !snapHasLearner {
+		t.Fatalf("persisted r/snap ConfState missing learner %d: %+v", learnerID, persistedSnap.Metadata.GetConfState())
+	}
+	_ = leader.Stop()
+	stopped[leaderIdx] = true
+	restarted, err := New(cfgs[leaderIdx])
+	if err != nil {
+		t.Fatalf("restart leader: %v", err)
+	}
+	defer restarted.Stop()
+
+	foundLearner := false
+	if restarted.raft.confState != nil {
+		for _, lid := range restarted.raft.confState.Learners {
+			if lid == learnerID {
+				foundLearner = true
+				break
+			}
+		}
+	}
+	if !foundLearner {
+		t.Fatalf("restarted leader lost learner %d from ConfState: %+v", learnerID, restarted.raft.confState)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	resp, err := restarted.Range(ctx, &pb.RangeRequest{Key: []byte("/ccwin/k-017"), Serializable: true})
+	cancel()
+	if err != nil || len(resp.Kvs) != 1 || len(resp.Kvs[0].Value) != 32<<10 {
+		t.Fatalf("restarted leader serializable Range k-025: err=%v kvs=%d", err, len(resp.Kvs))
 	}
 }

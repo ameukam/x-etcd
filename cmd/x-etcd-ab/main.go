@@ -43,6 +43,7 @@ func summarize(name string, lats []float64, errs int64, dur time.Duration, extra
 	sort.Float64s(lats)
 	sec := dur.Seconds()
 	ops := int64(len(lats))
+	fmt.Fprintf(os.Stderr, "[PHASE] %s ops=%d err=%d p99=%.2fms\n", name, ops, errs, pct(lats, 0.99))
 	return WorkloadResult{
 		Name:   name,
 		Ops:    ops,
