@@ -3,7 +3,10 @@ package server
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -428,4 +431,371 @@ func TestRaftLinearizabilityCASAndReadsUnderLeaderFailover(t *testing.T) {
 		}
 	}
 	t.Logf("linearizability verified: %d total events, %d CAS writes across live leader failover", len(events), len(writeByRev)-1)
+}
+
+// tcpPartitionProxy forwards TCP connections to a target address and can blackhole
+// all traffic on demand to simulate a live network partition without stopping the node.
+type tcpPartitionProxy struct {
+	lis       net.Listener
+	target    string
+	blackhole atomic.Bool
+	mu        sync.Mutex
+	conns     map[net.Conn]struct{}
+	closed    bool
+}
+
+func newTCPPartitionProxy(t *testing.T, target string) *tcpPartitionProxy {
+	t.Helper()
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	p := &tcpPartitionProxy{
+		lis:    lis,
+		target: target,
+		conns:  make(map[net.Conn]struct{}),
+	}
+	go p.serve()
+	return p
+}
+
+func (p *tcpPartitionProxy) Addr() string { return p.lis.Addr().String() }
+
+func (p *tcpPartitionProxy) SetBlackhole(on bool) {
+	p.blackhole.Store(on)
+	if on {
+		p.mu.Lock()
+		for c := range p.conns {
+			_ = c.Close()
+		}
+		p.mu.Unlock()
+	}
+}
+
+func (p *tcpPartitionProxy) Close() {
+	p.mu.Lock()
+	p.closed = true
+	for c := range p.conns {
+		_ = c.Close()
+	}
+	p.mu.Unlock()
+	_ = p.lis.Close()
+}
+
+func (p *tcpPartitionProxy) track(c net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.blackhole.Load() {
+		return false
+	}
+	p.conns[c] = struct{}{}
+	return true
+}
+
+func (p *tcpPartitionProxy) untrack(c net.Conn) {
+	p.mu.Lock()
+	delete(p.conns, c)
+	p.mu.Unlock()
+}
+
+func (p *tcpPartitionProxy) serve() {
+	var d net.Dialer
+	for {
+		in, err := p.lis.Accept()
+		if err != nil {
+			return
+		}
+		if p.blackhole.Load() {
+			_ = in.Close()
+			continue
+		}
+		go func(src net.Conn) {
+			defer src.Close()
+			if !p.track(src) {
+				return
+			}
+			defer p.untrack(src)
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			dst, derr := d.DialContext(ctx, "tcp", p.target)
+			cancel()
+			if derr != nil {
+				return
+			}
+			defer dst.Close()
+			if !p.track(dst) {
+				return
+			}
+			defer p.untrack(dst)
+			done := make(chan struct{})
+			go func() {
+				_, _ = io.Copy(dst, src)
+				_ = dst.Close()
+				close(done)
+			}()
+			_, _ = io.Copy(src, dst)
+			<-done
+		}(in)
+	}
+}
+
+func checkRealTimeMonotonicity(events []linEvent) error {
+	for i := range events {
+		for j := range events {
+			if events[i].end.Before(events[j].start) && events[j].rev < events[i].rev {
+				return fmt.Errorf("linearizability violation: %s(rev=%d) completed before %s(rev=%d) started",
+					events[i].kind, events[i].rev, events[j].kind, events[j].rev)
+			}
+		}
+	}
+	return nil
+}
+
+// TestLinearizabilityCheckerRejectsStaleRead verifies the real-time monotonicity
+// checker catches a synthetic stale read (negative test).
+func TestLinearizabilityCheckerRejectsStaleRead(t *testing.T) {
+	t.Parallel()
+	t0 := time.Now()
+	evs := []linEvent{
+		{kind: "cas", start: t0, end: t0.Add(10 * time.Millisecond), rev: 5},
+		{kind: "get", start: t0.Add(20 * time.Millisecond), end: t0.Add(30 * time.Millisecond), rev: 4},
+	}
+	if err := checkRealTimeMonotonicity(evs); err == nil {
+		t.Fatalf("expected checkRealTimeMonotonicity to reject stale read rev=4 after rev=5")
+	}
+}
+
+// TestRaftMultiKeyTxnLinearizabilityUnderAsymmetricPartition runs atomic 2-key CAS
+// balance transfers (/bank/a + /bank/b == 200) and multi-key linearizable reads across
+// all 3 nodes while blackholing the active leader's peer TCP proxy mid-flight (leaving
+// the old leader process running to test CheckQuorum & stale-read rejection), then heals
+// the partition and verifies conservation, real-time monotonicity, and 3-node convergence.
+func TestRaftMultiKeyTxnLinearizabilityUnderAsymmetricPartition(t *testing.T) {
+	realPeerAddrs := make([]string, 3)
+	proxies := make([]*tcpPartitionProxy, 3)
+	peers := make([]Peer, 3)
+	for i := range 3 {
+		realPeerAddrs[i] = freeLocalPeerAddr(t)
+		proxies[i] = newTCPPartitionProxy(t, realPeerAddrs[i])
+		peers[i] = Peer{
+			ID:       uint64(i + 1),
+			Name:     fmt.Sprintf("part-n%d", i+1),
+			PeerAddr: proxies[i].Addr(),
+		}
+	}
+	defer func() {
+		for _, p := range proxies {
+			p.Close()
+		}
+	}()
+	cfgs := make([]Config, 3)
+	for i := range 3 {
+		cfgs[i] = Config{
+			Name:                  peers[i].Name,
+			ListenAddr:            "127.0.0.1:0",
+			PeerAddr:              realPeerAddrs[i],
+			InitialCluster:        peers,
+			ClusterID:             503,
+			MemberID:              peers[i].ID,
+			Backend:               storage.Config{Type: "pebble", Dir: t.TempDir()},
+			RaftHeartbeatInterval: 40 * time.Millisecond,
+			RaftElectionTimeout:   400 * time.Millisecond,
+		}
+	}
+	srvs, err := StartCluster(cfgs)
+	if err != nil {
+		t.Fatalf("StartCluster: %v", err)
+	}
+	defer func() {
+		for _, s := range srvs {
+			_ = s.Stop()
+		}
+	}()
+
+	leaderIdx := -1
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && leaderIdx < 0; {
+		for i, s := range srvs {
+			if s.raft != nil && s.raft.leader.Load() == s.cfg.MemberID {
+				leaderIdx = i
+				break
+			}
+		}
+		if leaderIdx < 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if leaderIdx < 0 {
+		t.Fatalf("no leader elected")
+	}
+
+	const keyA, keyB = "/bank/a", "/bank/b"
+	const totalBalance = 200
+	seedCtx, seedCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, err = srvs[leaderIdx].Txn(seedCtx, &pb.TxnRequest{
+		Success: []*pb.RequestOp{
+			{Request: &pb.RequestOp_RequestPut{RequestPut: &pb.PutRequest{Key: []byte(keyA), Value: []byte("100")}}},
+			{Request: &pb.RequestOp_RequestPut{RequestPut: &pb.PutRequest{Key: []byte(keyB), Value: []byte("100")}}},
+		},
+	})
+	seedCancel()
+	if err != nil {
+		t.Fatalf("seed bank accounts: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []linEvent
+	var transfers atomic.Int64
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// 4 concurrent multi-key CAS transfer workers across all 3 servers.
+	for w := range 4 {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for idx := w; ; idx++ {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				srv := srvs[idx%3]
+				rctx, rcancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+				rr, rerr := srv.Txn(rctx, &pb.TxnRequest{
+					Success: []*pb.RequestOp{
+						{Request: &pb.RequestOp_RequestRange{RequestRange: &pb.RangeRequest{Key: []byte(keyA)}}},
+						{Request: &pb.RequestOp_RequestRange{RequestRange: &pb.RangeRequest{Key: []byte(keyB)}}},
+					},
+				})
+				rcancel()
+				if rerr != nil || len(rr.Responses) != 2 {
+					time.Sleep(15 * time.Millisecond)
+					continue
+				}
+				kvsA := rr.Responses[0].GetResponseRange().Kvs
+				kvsB := rr.Responses[1].GetResponseRange().Kvs
+				if len(kvsA) != 1 || len(kvsB) != 1 {
+					continue
+				}
+				a, errA := strconv.Atoi(string(kvsA[0].Value))
+				b, errB := strconv.Atoi(string(kvsB[0].Value))
+				if errA != nil || errB != nil || a+b != totalBalance {
+					t.Errorf("torn balance read in writer: a=%d b=%d (sum=%d != %d)", a, b, a+b, totalBalance)
+					return
+				}
+				nextA, nextB := a-1, b+1
+				if a <= 10 {
+					nextA, nextB = a+1, b-1
+				}
+				t0 := time.Now()
+				tctx, tcancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+				tr, terr := srv.Txn(tctx, &pb.TxnRequest{
+					Compare: []*pb.Compare{
+						{Target: pb.Compare_MOD, Result: pb.Compare_EQUAL, Key: []byte(keyA), TargetUnion: &pb.Compare_ModRevision{ModRevision: kvsA[0].ModRevision}},
+						{Target: pb.Compare_MOD, Result: pb.Compare_EQUAL, Key: []byte(keyB), TargetUnion: &pb.Compare_ModRevision{ModRevision: kvsB[0].ModRevision}},
+					},
+					Success: []*pb.RequestOp{
+						{Request: &pb.RequestOp_RequestPut{RequestPut: &pb.PutRequest{Key: []byte(keyA), Value: []byte(strconv.Itoa(nextA))}}},
+						{Request: &pb.RequestOp_RequestPut{RequestPut: &pb.PutRequest{Key: []byte(keyB), Value: []byte(strconv.Itoa(nextB))}}},
+					},
+				})
+				tcancel()
+				t1 := time.Now()
+				if terr == nil && tr.Succeeded {
+					transfers.Add(1)
+					mu.Lock()
+					events = append(events, linEvent{kind: "cas", start: t0, end: t1, rev: tr.Header.Revision})
+					mu.Unlock()
+				}
+			}
+		}(w)
+	}
+
+	// 2 concurrent linearizable multi-key readers across all 3 servers (including partitioned old leader).
+	for r := range 2 {
+		wg.Add(1)
+		go func(r int) {
+			defer wg.Done()
+			for idx := r; ; idx++ {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				srv := srvs[idx%3]
+				t0 := time.Now()
+				ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+				rr, rerr := srv.Txn(ctx, &pb.TxnRequest{
+					Success: []*pb.RequestOp{
+						{Request: &pb.RequestOp_RequestRange{RequestRange: &pb.RangeRequest{Key: []byte(keyA)}}},
+						{Request: &pb.RequestOp_RequestRange{RequestRange: &pb.RangeRequest{Key: []byte(keyB)}}},
+					},
+				})
+				cancel()
+				t1 := time.Now()
+				if rerr != nil || len(rr.Responses) != 2 {
+					continue
+				}
+				kvsA := rr.Responses[0].GetResponseRange().Kvs
+				kvsB := rr.Responses[1].GetResponseRange().Kvs
+				if len(kvsA) != 1 || len(kvsB) != 1 {
+					continue
+				}
+				a, errA := strconv.Atoi(string(kvsA[0].Value))
+				b, errB := strconv.Atoi(string(kvsB[0].Value))
+				if errA != nil || errB != nil || a+b != totalBalance {
+					t.Errorf("torn multi-key read at rev=%d: a=%d b=%d (sum=%d != %d)", rr.Header.Revision, a, b, a+b, totalBalance)
+					return
+				}
+				mu.Lock()
+				events = append(events, linEvent{kind: "get", start: t0, end: t1, rev: rr.Header.Revision})
+				mu.Unlock()
+			}
+		}(r)
+	}
+
+	// Run 500ms healthy -> blackhole active leader's peer proxy for 1.2s -> heal -> run 1.0s.
+	time.Sleep(500 * time.Millisecond)
+	proxies[leaderIdx].SetBlackhole(true)
+	time.Sleep(1200 * time.Millisecond)
+	proxies[leaderIdx].SetBlackhole(false)
+	time.Sleep(1000 * time.Millisecond)
+	close(stopCh)
+	wg.Wait()
+
+	if transfers.Load() < 5 || len(events) < 20 {
+		t.Fatalf("too few completed multi-key ops across partition+heal: transfers=%d events=%d", transfers.Load(), len(events))
+	}
+	if err := checkRealTimeMonotonicity(events); err != nil {
+		t.Fatalf("%v", err)
+	}
+
+	// Verify all 3 nodes converge to the exact same final (a, b) with a+b == 200 after heal.
+	var wantA, wantB string
+	for i, s := range srvs {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rr, rerr := s.Txn(ctx, &pb.TxnRequest{
+			Success: []*pb.RequestOp{
+				{Request: &pb.RequestOp_RequestRange{RequestRange: &pb.RangeRequest{Key: []byte(keyA)}}},
+				{Request: &pb.RequestOp_RequestRange{RequestRange: &pb.RangeRequest{Key: []byte(keyB)}}},
+			},
+		})
+		cancel()
+		if rerr != nil || len(rr.Responses) != 2 {
+			t.Fatalf("post-heal node %d Txn Range: err=%v", i+1, rerr)
+		}
+		gotA := string(rr.Responses[0].GetResponseRange().Kvs[0].Value)
+		gotB := string(rr.Responses[1].GetResponseRange().Kvs[0].Value)
+		a, _ := strconv.Atoi(gotA)
+		b, _ := strconv.Atoi(gotB)
+		if a+b != totalBalance {
+			t.Fatalf("post-heal node %d balance broken: a=%d b=%d", i+1, a, b)
+		}
+		if i == 0 {
+			wantA, wantB = gotA, gotB
+		} else if gotA != wantA || gotB != wantB {
+			t.Fatalf("post-heal divergence: node 1 has (%s,%s) vs node %d has (%s,%s)", wantA, wantB, i+1, gotA, gotB)
+		}
+	}
+	t.Logf("multi-key partition linearizability verified: %d events, %d atomic transfers, final=(%s,%s)", len(events), transfers.Load(), wantA, wantB)
 }
