@@ -109,7 +109,11 @@ func openRaftWALWithFS(dir string, fs vfs.FS) (*raftWAL, walReplay, error) {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return nil, walReplay{}, fmt.Errorf("raftwal mkdir: %w", err)
 		}
-		_ = syncDir(nil, filepath.Dir(filepath.Clean(dir)))
+		parent := filepath.Dir(filepath.Clean(dir))
+		_ = syncDir(nil, parent)
+		if grand := filepath.Dir(parent); grand != parent {
+			_ = syncDir(nil, grand)
+		}
 	}
 	var names []string
 	if fs != nil {

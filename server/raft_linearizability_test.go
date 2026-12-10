@@ -178,11 +178,12 @@ func TestRaftRealPebbleStrictVFSPowerLossRecovery(t *testing.T) {
 }
 
 type linEvent struct {
-	kind  string // "cas" or "get"
-	start time.Time
-	end   time.Time
-	rev   int64
-	val   string
+	kind   string // "cas" or "get"
+	start  time.Time
+	end    time.Time
+	rev    int64
+	modRev int64
+	val    string
 }
 
 // TestRaftLinearizabilityCASAndReadsUnderLeaderFailover runs concurrent Kubernetes-style
@@ -252,6 +253,7 @@ func TestRaftLinearizabilityCASAndReadsUnderLeaderFailover(t *testing.T) {
 	var mu sync.Mutex
 	var events []linEvent
 	writeByRev := map[int64]string{seedResp.Header.Revision: "v-0"}
+	attemptedAt := map[string]time.Time{"v-0": time.Now()}
 	var seq atomic.Int64
 	stopCh := make(chan struct{})
 
@@ -278,6 +280,9 @@ func TestRaftLinearizabilityCASAndReadsUnderLeaderFailover(t *testing.T) {
 				curMod := gr.Kvs[0].ModRevision
 				val := fmt.Sprintf("v-%d", seq.Add(1))
 				t0 := time.Now()
+				mu.Lock()
+				attemptedAt[val] = t0
+				mu.Unlock()
 				tctx, tcancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 				tr, terr := srv.Txn(tctx, &pb.TxnRequest{
 					Compare: []*pb.Compare{{
@@ -326,7 +331,14 @@ func TestRaftLinearizabilityCASAndReadsUnderLeaderFailover(t *testing.T) {
 				t1 := time.Now()
 				if gerr == nil && len(gr.Kvs) == 1 {
 					mu.Lock()
-					events = append(events, linEvent{kind: "get", start: t0, end: t1, rev: gr.Header.Revision, val: string(gr.Kvs[0].Value)})
+					events = append(events, linEvent{
+						kind:   "get",
+						start:  t0,
+						end:    t1,
+						rev:    gr.Header.Revision,
+						modRev: gr.Kvs[0].ModRevision,
+						val:    string(gr.Kvs[0].Value),
+					})
 					mu.Unlock()
 				}
 			}
@@ -355,6 +367,25 @@ func TestRaftLinearizabilityCASAndReadsUnderLeaderFailover(t *testing.T) {
 		}
 	}
 
+	// Reconcile any indeterminate CAS write (errored/timed-out during leader kill) that
+	// committed on the quorum and was subsequently observed by a linearizable Get.
+	for _, ev := range events {
+		if ev.kind != "get" {
+			continue
+		}
+		if existing, ok := writeByRev[ev.modRev]; ok {
+			if existing != ev.val {
+				t.Fatalf("conflicting values at ModRevision %d: %q vs %q", ev.modRev, existing, ev.val)
+			}
+			continue
+		}
+		propAt, proposed := attemptedAt[ev.val]
+		if !proposed || propAt.After(ev.end) {
+			t.Fatalf("Get at rev=%d (modRev=%d) observed unproposed/future value %q", ev.rev, ev.modRev, ev.val)
+		}
+		writeByRev[ev.modRev] = ev.val
+	}
+
 	// 2. Register value-to-revision consistency: every linearizable Get at rev R must
 	// observe the exact value written at the highest write revision <= R.
 	writeRevs := make([]int64, 0, len(writeByRev))
@@ -376,15 +407,25 @@ func TestRaftLinearizabilityCASAndReadsUnderLeaderFailover(t *testing.T) {
 		}
 	}
 
-	// 3. Final surviving quorum must hold the highest acknowledged CAS write.
+	// 3. Final surviving quorum must hold at least the highest acknowledged CAS write.
 	lastWriteRev := writeRevs[len(writeRevs)-1]
 	wantFinal := writeByRev[lastWriteRev]
 	survivor := srvs[(leaderIdx+1)%3]
 	fctx, fcancel := context.WithTimeout(context.Background(), 5*time.Second)
 	finalResp, ferr := survivor.Range(fctx, &pb.RangeRequest{Key: []byte(key)})
 	fcancel()
-	if ferr != nil || len(finalResp.Kvs) != 1 || string(finalResp.Kvs[0].Value) != wantFinal {
-		t.Fatalf("final surviving quorum state mismatch: err=%v got=%v want=%q (rev=%d)", ferr, finalResp, wantFinal, lastWriteRev)
+	if ferr != nil || len(finalResp.Kvs) != 1 {
+		t.Fatalf("final surviving quorum Range failed: err=%v resp=%v", ferr, finalResp)
+	}
+	finalVal := string(finalResp.Kvs[0].Value)
+	finalMod := finalResp.Kvs[0].ModRevision
+	if finalMod < lastWriteRev || (finalMod == lastWriteRev && finalVal != wantFinal) {
+		t.Fatalf("final surviving quorum state regressed: modRev=%d val=%q, want >= rev=%d (%q)", finalMod, finalVal, lastWriteRev, wantFinal)
+	}
+	if finalMod > lastWriteRev {
+		if _, ok := attemptedAt[finalVal]; !ok {
+			t.Fatalf("final surviving quorum observed unproposed value %q at modRev=%d", finalVal, finalMod)
+		}
 	}
 	t.Logf("linearizability verified: %d total events, %d CAS writes across live leader failover", len(events), len(writeByRev)-1)
 }
