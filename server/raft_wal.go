@@ -565,7 +565,7 @@ func (w *raftWAL) Save(snap *raftpb.Snapshot, entries []*raftpb.Entry, hs *raftp
 		w.buf = make([]byte, 0, 64*1024)
 	}
 	if syncWrite {
-		return w.curFile.Sync()
+		return syncWALFile(w.curFile)
 	}
 	return nil
 }
@@ -604,7 +604,7 @@ func (w *raftWAL) Compact(snap *raftpb.Snapshot, appliedIdx uint64) error {
 		w.curMax = appliedIdx
 		w.segs[len(w.segs)-1].maxIndex = w.curMax
 	}
-	if err := w.curFile.Sync(); err != nil {
+	if err := syncWALFile(w.curFile); err != nil {
 		return err
 	}
 	// Delete ONLY a contiguous prefix of sealed segments whose maxIndex <= appliedIdx.

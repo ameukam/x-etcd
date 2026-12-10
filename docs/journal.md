@@ -201,6 +201,8 @@ Independent technical reviews surfaced five WAL/durability defects, each fixed a
 | W5b Mixed Churn 20MB LIST (2w) | `30.4/s` | `65.42 / 84.71 ms` | `59.8/s` | `33.52 / 48.60 ms` | `1.96×` / `1.74×` |
 | W6a Watch Fanout Seq (500w×500p) | `207,922.7/s` | `2.67 / 4.99 ms` | `172,518.1/s` | `3.31 / 4.56 ms` | `0.83×` / `1.09×` |
 | W6b Watch Fanout Conc (1000w×16w) | `1,898,857.1/s` | `84.57 / 177.98 ms` | `2,841,245.3/s` | `7.84 / 12.67 ms` | `1.50×` / `14.05×` |
+
+*Follow-up Linux ext4 `fsync` vs `fdatasync` A/B (`n=1`, same 3 × `n4-standard-16` `us-central1-{a,b,c}` `hyperdisk-balanced` topology, `0` errors, `0` GCP orphans): switching `raftWAL` hot-path syncs (`Save`, `Compact`) from `f.Sync()` to `syscall.Fdatasync` (`server/raft_wal_linux.go`) reduced `wal_fsync_avg` across all 3 zones from `[1.77, 1.88, 2.23] ms` to **`[1.39, 1.46, 1.81] ms` (`-19%` to `-22%`)** and lifted single-writer sequential `W6a` watch fanout from `175,808/s` (`p99 4.95 ms`) to **`213,619/s` (`+21.5%`, `p99 3.89 ms`)**, exceeding `etcd v3.7.4`'s `207,923/s` (`p99 4.99 ms`). In the same session, `kube-apiserver v1.37.2` + `kwok v0.8.0` booted on 3-AZ `x-etcd` and created `5,000` KWOK nodes in `5.21 s` (`959.1 nodes/s`), after which the long-running SSH session dropped (`exit 255`, no `ServerAliveInterval`) before `run_gke_5phase_5k.py` printed its final summary.*
 ---
 
 ## 5. Verification Matrix (Initial Public Release)
