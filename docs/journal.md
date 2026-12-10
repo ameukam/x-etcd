@@ -185,6 +185,22 @@ Independent technical reviews surfaced five WAL/durability defects, each fixed a
 | W5b Mixed Churn 20MB LIST (2w) | `49.8/s` (`[49.8, 50.6, 47.3]`) | `37.94 / 66.41 ms` | `67.3/s` (`[85.2, 67.3, 61.1]`) | `29.25 / 48.49 ms` | `1.35×` / `1.44×` / `1.37×` |
 | W6a Watch Fanout Seq (500w×500p) | `64,360/s` (`[73k, 63k, 64k]`) | `6.87 / 22.58 ms` | `86,849/s` (`[87k, 87k, 77k]`) | `6.43 / 11.98 ms` | `1.35×` / `1.26×` / `1.89×` |
 | W6b Watch Fanout Conc (1000w×16w) | `807,185/s` (`[807k, 814k, 724k]`) | `75.45 / 146.09 ms` | `1,243,350/s` (`[1.78M, 1.18M, 1.24M]`) | `14.46 / 27.87 ms` | `1.54×` / `1.79×` / `5.24×` |
+
+### 4.5 Live 3-AZ GCP Multi-Zone WAN A/B (`n=1`, `3 × n4-standard-16`, `us-central1-{a,b,c}`, `32d2266`)
+
+*Executed on 3 × `n4-standard-16` (`hyperdisk-balanced` 100 GB, Ubuntu 24.04) across `us-central1-a/b/c` in `k8s-project-albert-d8da` (`n=1` direct `x-etcd-ab` W1–W6b A/B; all VMs and firewall rule deleted and verified `0` orphans post-run; note: this is a direct 3-AZ WAN A/B, not a 5,000-KWOK-node `kube-apiserver` run). `0` errors on all 18 workloads. Leader changes: `x-etcd` **`lc = 1`** on all 3 zones vs `etcd v3.7.4` `lc = [1, 2, 2]`. Disk: `x-etcd` **`271.4–271.6 MB`/node** vs `etcd` **`916.3 MB`/node** (`3.37×` smaller). `wal_fsync_avg`: `x-etcd` `1.65–1.95 ms` vs `etcd` `1.29–1.61 ms`. Post-W6b RSS: `x-etcd` leader `332.9 MB` / followers `225.5–227.7 MB` vs `etcd` leader `212.0 MB` / followers `135.5–138.5 MB`.*
+
+| Workload (3-AZ GCP `n4-standard-16`, n=1) | `etcd v3.7.4` | `etcd` p50 / p99 | `x-etcd` (`32d2266`) | `x-etcd` p50 / p99 | Ratio (ops / p99) |
+|---|---|---|---|---|---|
+| W1 Lease CAS (256B, 64w) | `10,789.0/s` | `5.77 / 10.16 ms` | `12,408.9/s` | `4.99 / 7.89 ms` | `1.15×` / `1.29×` |
+| W2 Pod Put (20KB, 32w) | `3,453.9/s` | `8.62 / 21.42 ms` | `4,149.4/s` | `7.38 / 13.33 ms` | `1.20×` / `1.61×` |
+| W3a Linear Get Leader (64w) | `29,117.7/s` | `2.19 / 2.85 ms` | `34,131.3/s` | `1.86 / 2.54 ms` | `1.17×` / `1.12×` |
+| W3b Linear Get Follower (64w) | `15,880.5/s` | `4.02 / 4.59 ms` | `17,236.5/s` | `3.69 / 4.63 ms` | `1.09×` / `0.99×` |
+| W4 10k-Key 20MB LIST (Idle) | `17.5/s` | `52.71 / 60.97 ms` | `29.3/s` | `30.01 / 38.65 ms` | `1.67×` / `1.58×` |
+| W5a Mixed Churn CAS (32w) | `5,657.2/s` | `5.45 / 10.13 ms` | `6,537.2/s` | `4.71 / 8.07 ms` | `1.16×` / `1.25×` |
+| W5b Mixed Churn 20MB LIST (2w) | `30.4/s` | `65.42 / 84.71 ms` | `59.8/s` | `33.52 / 48.60 ms` | `1.96×` / `1.74×` |
+| W6a Watch Fanout Seq (500w×500p) | `207,922.7/s` | `2.67 / 4.99 ms` | `172,518.1/s` | `3.31 / 4.56 ms` | `0.83×` / `1.09×` |
+| W6b Watch Fanout Conc (1000w×16w) | `1,898,857.1/s` | `84.57 / 177.98 ms` | `2,841,245.3/s` | `7.84 / 12.67 ms` | `1.50×` / `14.05×` |
 ---
 
 ## 5. Verification Matrix (Initial Public Release)

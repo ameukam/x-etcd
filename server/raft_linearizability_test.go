@@ -756,13 +756,30 @@ func TestRaftMultiKeyTxnLinearizabilityUnderAsymmetricPartition(t *testing.T) {
 
 	// Run 500ms healthy -> blackhole active leader's peer proxy for 1.2s -> heal -> run 1.0s.
 	time.Sleep(500 * time.Millisecond)
+	oldLeaderID := srvs[leaderIdx].cfg.MemberID
+	beforeLC := make([]uint64, len(srvs))
+	for i, s := range srvs {
+		beforeLC[i] = s.RaftLeaderChanges()
+	}
 	proxies[leaderIdx].SetBlackhole(true)
 	time.Sleep(1200 * time.Millisecond)
+	var newLeaderElected bool
+	for i, s := range srvs {
+		if i == leaderIdx {
+			continue
+		}
+		if cur := s.raft.leader.Load(); (cur != 0 && cur != oldLeaderID) || s.RaftLeaderChanges() > beforeLC[i] {
+			newLeaderElected = true
+			break
+		}
+	}
 	proxies[leaderIdx].SetBlackhole(false)
 	time.Sleep(1000 * time.Millisecond)
 	close(stopCh)
 	wg.Wait()
-
+	if !newLeaderElected {
+		t.Fatalf("expected TCP blackhole on leader %d to trigger leader failover on surviving quorum", oldLeaderID)
+	}
 	if transfers.Load() < 5 || len(events) < 20 {
 		t.Fatalf("too few completed multi-key ops across partition+heal: transfers=%d events=%d", transfers.Load(), len(events))
 	}
