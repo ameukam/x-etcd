@@ -458,7 +458,7 @@ func newRaftNode(s *Server, cfg Config) (*raftNode, error) {
 	}
 	if walRoot != "" {
 		var walRep walReplay
-		wal, walRep, err = openRaftWAL(filepath.Join(walRoot, "raft-wal"))
+		wal, walRep, err = openRaftWALWithFS(filepath.Join(walRoot, "raft-wal"), cfg.Backend.PebbleFS)
 		if err != nil {
 			return nil, fmt.Errorf("raft wal open: %w", err)
 		}

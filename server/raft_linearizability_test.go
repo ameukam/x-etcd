@@ -14,11 +14,12 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// TestRaftRealPebbleStrictVFSPowerLossRecovery exercises real PebbleBackend running
-// on pebble/vfs.NewStrictMem() in Raft mode (BatchNoSync MVCC apply). It simulates an
-// instant hard power cut (ignoring Close syncs and calling ResetToSyncedState to drop
-// all unsynced Pebble writes), then restarts the node and verifies 100% of acknowledged
-// writes are recovered cleanly from the synced Raft WAL.
+// TestRaftRealPebbleStrictVFSPowerLossRecovery exercises BOTH real PebbleBackend and
+// raftWAL running on the same pebble/vfs.NewStrictMem() in Raft mode (BatchNoSync MVCC
+// apply + synced raftWAL). It simulates an instant hard power cut (ignoring Close syncs
+// and calling ResetToSyncedState to drop all unsynced writes across BOTH Pebble and
+// raftWAL), confirms unsynced Pebble MVCC keys are wiped (0/50), then restarts the node
+// and verifies 100% of acknowledged writes recover cleanly from the strictFS raftWAL.
 func TestRaftRealPebbleStrictVFSPowerLossRecovery(t *testing.T) {
 	strictFS := vfs.NewStrictMem()
 
@@ -30,7 +31,7 @@ func TestRaftRealPebbleStrictVFSPowerLossRecovery(t *testing.T) {
 			PeerAddr: freeLocalPeerAddr(t),
 		}
 	}
-	walDir0 := t.TempDir()
+	const walDir0 = "/pebble-n1-wal"
 	cfgs := []Config{
 		{
 			Name:                  peers[0].Name,

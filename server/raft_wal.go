@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -39,11 +40,19 @@ type walSegMeta struct {
 // raftWAL is a dedicated append-only, CRC32C-framed sequential WAL for Raft
 // HardState, Entries, and Snapshot metadata. Keeping the Raft WAL outside Pebble
 // isolates Raft fsync latency from LSM memtable flushes, L0 compactions, and tombstones.
+type walFile interface {
+	io.Reader
+	io.WriterAt
+	Sync() error
+	Close() error
+}
+
 type raftWAL struct {
 	mu      sync.Mutex
 	dir     string
+	fs      vfs.FS // nil uses real OS filesystem (*os.File with sparse Truncate prealloc)
 	curSeq  uint64
-	curFile *os.File
+	curFile walFile
 	curSize int64
 	curMax  uint64
 	lastHS  *raftpb.HardState
@@ -60,19 +69,72 @@ type walReplay struct {
 }
 
 func openRaftWAL(dir string) (*raftWAL, walReplay, error) {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return nil, walReplay{}, fmt.Errorf("raftwal mkdir: %w", err)
+	return openRaftWALWithFS(dir, nil)
+}
+
+func syncDir(fs vfs.FS, dir string) error {
+	if fs != nil {
+		df, err := fs.OpenDir(dir)
+		if err != nil {
+			return err
+		}
+		syncErr := df.Sync()
+		_ = df.Close()
+		return syncErr
 	}
-	dirEntries, err := os.ReadDir(dir)
+	df, err := os.Open(dir)
 	if err != nil {
-		return nil, walReplay{}, fmt.Errorf("raftwal readdir: %w", err)
+		return err
+	}
+	syncErr := df.Sync()
+	_ = df.Close()
+	return syncErr
+}
+
+func openRaftWALWithFS(dir string, fs vfs.FS) (*raftWAL, walReplay, error) {
+	if fs != nil {
+		if err := fs.MkdirAll(dir, 0o750); err != nil {
+			return nil, walReplay{}, fmt.Errorf("raftwal mkdir: %w", err)
+		}
+		// Sync newly created directory and its parent chain so the raft-wal entry survives power loss.
+		for cur := filepath.Clean(dir); ; {
+			parent := filepath.Dir(cur)
+			_ = syncDir(fs, parent)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	} else {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, walReplay{}, fmt.Errorf("raftwal mkdir: %w", err)
+		}
+		_ = syncDir(nil, filepath.Dir(filepath.Clean(dir)))
+	}
+	var names []string
+	if fs != nil {
+		list, err := fs.List(dir)
+		if err != nil {
+			return nil, walReplay{}, fmt.Errorf("raftwal list: %w", err)
+		}
+		names = list
+	} else {
+		dirEntries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, walReplay{}, fmt.Errorf("raftwal readdir: %w", err)
+		}
+		for _, de := range dirEntries {
+			if !de.IsDir() {
+				names = append(names, de.Name())
+			}
+		}
 	}
 	var seqs []uint64
-	for _, de := range dirEntries {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".wal") {
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".wal") {
 			continue
 		}
-		numStr := strings.TrimSuffix(de.Name(), ".wal")
+		numStr := strings.TrimSuffix(name, ".wal")
 		seq, perr := strconv.ParseUint(numStr, 10, 64)
 		if perr == nil && seq > 0 {
 			seqs = append(seqs, seq)
@@ -82,6 +144,7 @@ func openRaftWAL(dir string) (*raftWAL, walReplay, error) {
 
 	w := &raftWAL{
 		dir: dir,
+		fs:  fs,
 		buf: make([]byte, 0, 64*1024),
 	}
 	var rep walReplay
@@ -127,13 +190,15 @@ func openRaftWAL(dir string) (*raftWAL, walReplay, error) {
 			return nil, walReplay{}, err
 		}
 	} else {
-		f, err := os.OpenFile(w.segPath(w.curSeq), os.O_RDWR, 0o600)
+		f, err := w.openFileRW(w.segPath(w.curSeq), false)
 		if err != nil {
 			return nil, walReplay{}, err
 		}
 		if w.curSize < walMaxSegmentBytes {
-			if terr := f.Truncate(walMaxSegmentBytes); terr == nil {
-				_ = f.Sync()
+			if tr, ok := f.(interface{ Truncate(int64) error }); ok {
+				if terr := tr.Truncate(walMaxSegmentBytes); terr == nil {
+					_ = f.Sync()
+				}
 			}
 		}
 		w.curFile = f
@@ -141,12 +206,40 @@ func openRaftWAL(dir string) (*raftWAL, walReplay, error) {
 	return w, rep, nil
 }
 
+func (w *raftWAL) openFileRW(path string, create bool) (walFile, error) {
+	if w.fs != nil {
+		return w.fs.OpenReadWrite(path)
+	}
+	flags := os.O_RDWR
+	if create {
+		flags |= os.O_CREATE
+	}
+	return os.OpenFile(path, flags, 0o600)
+}
+
+func truncateOrZero(f walFile, validOff int64) error {
+	if tr, ok := f.(interface{ Truncate(int64) error }); ok {
+		return tr.Truncate(validOff)
+	}
+	if st, ok := f.(interface{ Stat() (os.FileInfo, error) }); ok {
+		info, err := st.Stat()
+		if err != nil {
+			return err
+		}
+		if rem := info.Size() - validOff; rem > 0 {
+			_, err = f.WriteAt(make([]byte, rem), validOff)
+			return err
+		}
+	}
+	return nil
+}
+
 func (w *raftWAL) segPath(seq uint64) string {
 	return filepath.Join(w.dir, fmt.Sprintf("%016d.wal", seq))
 }
 
 func (w *raftWAL) replaySegment(path string, allowTruncate bool, rep *walReplay, entByIdx map[uint64]*raftpb.Entry, snapIdx *uint64) (uint64, int64, error) {
-	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	f, err := w.openFileRW(path, false)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -163,7 +256,7 @@ func (w *raftWAL) replaySegment(path string, allowTruncate bool, rep *walReplay,
 		}
 		if rerr != nil {
 			if allowTruncate && errors.Is(rerr, io.ErrUnexpectedEOF) {
-				if terr := f.Truncate(validOff); terr != nil {
+				if terr := truncateOrZero(f, validOff); terr != nil {
 					return 0, 0, terr
 				}
 				break
@@ -183,7 +276,7 @@ func (w *raftWAL) replaySegment(path string, allowTruncate bool, rep *walReplay,
 		}
 		if recLen < 1 || recLen > uint32(maxChunkedTotal) {
 			if allowTruncate {
-				if terr := f.Truncate(validOff); terr != nil {
+				if terr := truncateOrZero(f, validOff); terr != nil {
 					return 0, 0, terr
 				}
 				_ = f.Sync()
@@ -194,7 +287,7 @@ func (w *raftWAL) replaySegment(path string, allowTruncate bool, rep *walReplay,
 		body := make([]byte, recLen)
 		if _, rerr = io.ReadFull(f, body); rerr != nil {
 			if allowTruncate && (errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF)) {
-				if terr := f.Truncate(validOff); terr != nil {
+				if terr := truncateOrZero(f, validOff); terr != nil {
 					return 0, 0, terr
 				}
 				_ = f.Sync()
@@ -204,7 +297,7 @@ func (w *raftWAL) replaySegment(path string, allowTruncate bool, rep *walReplay,
 		}
 		if crc32.Checksum(body, walCRC32Table) != wantCRC {
 			if allowTruncate {
-				if terr := f.Truncate(validOff); terr != nil {
+				if terr := truncateOrZero(f, validOff); terr != nil {
 					return 0, 0, terr
 				}
 				_ = f.Sync()
@@ -339,30 +432,46 @@ func (w *raftWAL) openNewSegmentLocked() error {
 	}
 	w.curSeq++
 	p := w.segPath(w.curSeq)
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := w.openFileRW(p, true)
 	if err != nil {
 		return err
 	}
-	// Preallocate logical file size once so subsequent WriteAt + Sync calls avoid
+	// Preallocate logical file size once on OS files so subsequent WriteAt + Sync calls avoid
 	// per-fsync filesystem inode-size metadata journal updates (~1.7x faster F_FULLFSYNC).
-	if err := f.Truncate(walMaxSegmentBytes); err != nil {
-		_ = f.Close()
-		return err
+	if tr, ok := f.(interface{ Truncate(int64) error }); ok {
+		if err := tr.Truncate(walMaxSegmentBytes); err != nil {
+			_ = f.Close()
+			return err
+		}
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		return err
 	}
-	df, err := os.Open(w.dir)
-	if err != nil {
-		_ = f.Close()
-		return err
-	}
-	syncErr := df.Sync()
-	_ = df.Close()
-	if syncErr != nil {
-		_ = f.Close()
-		return syncErr
+	if w.fs != nil {
+		df, err := w.fs.OpenDir(w.dir)
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+		syncErr := df.Sync()
+		_ = df.Close()
+		if syncErr != nil {
+			_ = f.Close()
+			return syncErr
+		}
+	} else {
+		df, err := os.Open(w.dir)
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+		syncErr := df.Sync()
+		_ = df.Close()
+		if syncErr != nil {
+			_ = f.Close()
+			return syncErr
+		}
 	}
 	w.curFile = f
 	w.curSize = 0
@@ -499,7 +608,11 @@ func (w *raftWAL) Compact(snap *raftpb.Snapshot, appliedIdx uint64) error {
 	// a term-change overwrite marker is never deleted while an older overwritten segment remains.
 	drop := 0
 	for drop < len(w.segs)-1 && w.segs[drop].maxIndex <= appliedIdx {
-		_ = os.Remove(w.segs[drop].path)
+		if w.fs != nil {
+			_ = w.fs.Remove(w.segs[drop].path)
+		} else {
+			_ = os.Remove(w.segs[drop].path)
+		}
 		drop++
 	}
 	if drop > 0 {
