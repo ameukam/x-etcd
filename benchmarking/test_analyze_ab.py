@@ -21,10 +21,44 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from analyze_ab import analyze, check_list, check_workload, paired_ratios, read_plan
+from pressure import keeps_up
 
 
 STUDY_ENV = ('ROUNDS=12 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0\n'
              'GOMAXPROCS=4 GOMEMLIMIT=default\n')
+
+
+class RenewalPressure(unittest.TestCase):
+    def setUp(self):
+        observation = dict(window_sec=10, sec=10, attempts=100, ops=100, ops_sec=10,
+                           errors=0, overload=0, samples_ms=list(range(1, 101)),
+                           p50_ms=50, p95_ms=95, p99_ms=99)
+        self.writes = dict(observation, offered=100)
+        self.reads = observation
+
+    def test_one_miss_fails_even_at_99_percent(self):
+        self.writes.update(ops=99, attempts=99, overload=1, ops_sec=9.9, samples_ms=list(range(1, 100)))
+        self.assertFalse(keeps_up(self.writes, self.reads, 10))
+        self.writes['overload'] = 0
+        with self.assertRaisesRegex(ValueError, 'lost arrival'):
+            keeps_up(self.writes, self.reads, 10)
+
+    def test_drain_can_fail_complete_work(self):
+        for elapsed, expected in [(10.1, True), (10.11, False)]:
+            for stream in (self.writes, self.reads):
+                stream.update(sec=elapsed, ops_sec=100 / elapsed)
+            self.assertEqual(keeps_up(self.writes, self.reads, 10), expected)
+
+    def test_list_failure_or_empty_stream_precludes_a_pass(self):
+        self.reads.update(attempts=101, errors=1)
+        self.assertFalse(keeps_up(self.writes, self.reads, 10))
+        self.reads.update(attempts=0, ops=0, ops_sec=0, errors=0, samples_ms=[], p50_ms=0, p95_ms=0, p99_ms=0)
+        self.assertFalse(keeps_up(self.writes, self.reads, 10))
+
+    def test_reject_tail_substitution(self):
+        self.writes['p99_ms'] = self.writes['p95_ms']
+        with self.assertRaisesRegex(ValueError, 'p99'):
+            keeps_up(self.writes, self.reads, 10)
 
 
 def write_study_plan(root, first='exxeexxeexxe'):

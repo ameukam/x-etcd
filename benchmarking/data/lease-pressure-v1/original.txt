@@ -1,0 +1,8 @@
+    raft_linearizability_test.go:285: final-read at revision 2: invalid Range for "/lin/register": &{<pointer> [] false 0}
+    raft_linearizability_test.go:285: final-read at revision 2: invalid Range for "/lin/register": &{<pointer> [] false 0}
+    raft_linearizability_test.go:285: final-read at revision 2: invalid Range for "/lin/register": &{<pointer> [] false 0}
+    --- FAIL: TestRaftRestartHistory/seed-17 (1.05s)
+    --- FAIL: TestRaftRestartHistory/seed-41 (1.04s)
+    --- FAIL: TestRaftRestartHistory/seed-97 (0.83s)
+        store_test.go:55: live read: &{Header:<nil> Kvs:[] More:false Count:0} revision=2 err=<nil>, want "first" at 2
+        store_test.go:55: live read: &{Header:<nil> Kvs:[] More:false Count:0} revision=2 err=<nil>, want "second" at 3

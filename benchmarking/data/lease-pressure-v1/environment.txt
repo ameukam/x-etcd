@@ -1,0 +1,11 @@
+PRESSURE=1 ROUNDS=4 rates=1000 3250 6500 9000
+etcd_sha256=2b7b9b8377f6983657311216dce89dfa1d58e530c647060c3b28ec986a44d08e
+GOMAXPROCS=4 GOMEMLIMIT=default
+Darwin 25.6.0 arm64
+go version go1.27.5 darwin/arm64
+hw.ncpu: 10
+hw.memsize: 25769803776
+vcs.revision=41d44ccf44b8f6917c991378388786f9c621b403
+vcs.modified=false
+vcs.revision=41d44ccf44b8f6917c991378388786f9c621b403
+vcs.modified=false

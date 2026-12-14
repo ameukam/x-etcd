@@ -1,0 +1,6 @@
+{"Action":"pass","Test":"TestUpstreamGuaranteedUpdateSuite/RunTestGuaranteedUpdate"}
+{"Action":"pass","Test":"TestUpstreamGuaranteedUpdateSuite/RunTestGuaranteedUpdateWithTTL"}
+{"Action":"pass","Test":"TestUpstreamGuaranteedUpdateSuite/RunTestGuaranteedUpdateChecksStoredData"}
+{"Action":"pass","Test":"TestUpstreamGuaranteedUpdateSuite/RunTestGuaranteedUpdateWithConflict"}
+{"Action":"pass","Test":"TestUpstreamGuaranteedUpdateSuite/RunTestGuaranteedUpdateWithSuggestionAndConflict"}
+{"Action":"pass","Test":"TestUpstreamGuaranteedUpdateSuite/ClientRevisionConflict"}

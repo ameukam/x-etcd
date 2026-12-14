@@ -246,6 +246,39 @@ def check_lease_elections():
     print(f'Replayed three lease elections and failovers ({calls} Status calls).', flush=True)
 
 
+def check_pressure(study, restart):
+    require(study['protocol'] == restart['protocol'] and study['capture'] == 'benchmarking/data/lease-pressure-v1'
+            and study['replay'] == f"python3 -B benchmarking/pressure.py {study['capture']}", 'renewal protocol')
+    capture = frozen_capture('lease-pressure-v1', study['manifest_sha256'])
+    page = ROOT / study['protocol']
+    article = page.read_text()
+    env = (capture / 'environment.txt').read_text().splitlines()
+    require(study['source'] in article and study['manifest_sha256'] in article
+            and [line for line in env if line.startswith('vcs.')] ==
+            [f"vcs.revision={study['source']}", 'vcs.modified=false'] * 2, 'renewal provenance')
+    replay = subprocess.check_output([sys.executable, '-B', str(ROOT / 'benchmarking/pressure.py'), str(capture)])
+    require(replay.decode().strip() in article, 'renewal schedule or reported decision differs')
+    for backend in ('etcd', 'xetcd'):
+        for prefix in ('', 'after-'):
+            adapter_results(capture / f'{prefix}{backend}.jsonl')
+    report = rows(page)
+    for name in ADAPTER_CASES:
+        require([name, 'pass', 'pass', 'pass', 'pass'] in report, f'{name}: missing paired compatibility result')
+    original = (capture / 'original.txt').read_text()
+    require(original.count('final-read at revision 2: invalid Range') == 3 and original.count('live read:') == 2,
+            'missing original failures')
+    trial = (capture / 'restart.tsv').read_text().splitlines()
+    require(len(trial) == 6, 'restart observation count')
+    for i, seed in enumerate(restart['restartSeeds']):
+        label = f'TestRaftRestartHistory/seed-{seed}'
+        first, second = trial[i*2:i*2+2]
+        require(f'FAIL: {label}' in original and first.startswith(label + '\t') and second.startswith(label + '\t'),
+                f'{seed}: missing before or after result')
+        values = re.findall(r'=(\d+|cut-[01])', first + second)
+        require(len(values) == 8 and values[0] == str(seed) and values in report, f'{seed}: restart table differs')
+    print('Replayed eight mixed cells, four adapter runs and three before/after restart records.', flush=True)
+
+
 def check_registry(claims):
     registry = json.loads((ROOT / 'docs/claims.json').read_text())
     text = (ROOT / 'docs/research.md').read_text().split('## Questions and evidence\n')[1].split('\n## ')[0]
@@ -261,6 +294,7 @@ def check_registry(claims):
     check_list_study(registry['questions']['Q3'])
     require(registry['questions']['Q3']['challenge'] == 'docs/robustness.md', 'missing crossover protocol')
     check_crossover(registry['questions']['Q3'])
+    check_pressure(registry['questions']['Q3']['pressure'], restart)
     for name, question in registry['questions'].items():
         require(question['limit'] and question['evidence'], f'{name}: missing evidence or limit')
         require(name == 'Q3' or (question['models'] and question['contrast']), f'{name}: missing comparison')
@@ -276,7 +310,7 @@ def check_registry(claims):
         profiles.update(references | controls)
     require(linked == claims.keys() and profiles == recovery.PROFILES.keys(), 'incomplete claim or profile links')
     require(datasets == {'lease-election-v1', 'list-pilot-v1', 'list-paired-v1',
-                         'list-repeat-v1-s1', 'list-repeat-v1-s2'}, 'incorrect frozen datasets')
+                         'list-repeat-v1-s1', 'list-repeat-v1-s2', 'lease-pressure-v1'}, 'incorrect frozen datasets')
     registry['claims'] = claims
     return registry
 

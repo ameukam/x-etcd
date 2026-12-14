@@ -21,7 +21,14 @@
       "contrast": [],
       "protocol": "docs/list-paired.md",
       "challenge": "docs/robustness.md",
-      "data": ["list-pilot-v1", "list-paired-v1", "list-repeat-v1-s1", "list-repeat-v1-s2"],
+      "data": ["list-pilot-v1", "list-paired-v1", "list-repeat-v1-s1", "list-repeat-v1-s2", "lease-pressure-v1"],
+      "pressure": {
+        "protocol": "docs/pressure.md",
+        "source": "41d44ccf44b8f6917c991378388786f9c621b403",
+        "capture": "benchmarking/data/lease-pressure-v1",
+        "manifest_sha256": "6b5efccd413eeb521b8dd505dcd791c1ec372330a7ae78e55e813cb2b9487a2e",
+        "replay": "python3 -B benchmarking/pressure.py benchmarking/data/lease-pressure-v1"
+      },
       "crossover": {
         "source": "e0f325f6bbbdd92a8b29ebc1300fadb903b95cea",
         "replay": "python3 -B benchmarking/repeat.py benchmarking/data",

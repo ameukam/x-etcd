@@ -1,0 +1,6 @@
+TestRaftRestartHistory/seed-17	raft_restart_history_test.go:105: seed=17 cut=5 completed=28 ambiguous=2 recovered_revision=8 winner=cut-0
+TestRaftRestartHistory/seed-17	raft_restart_history_test.go:105: MVCC records=7 r/applied=16
+TestRaftRestartHistory/seed-41	raft_restart_history_test.go:105: seed=41 cut=3 completed=18 ambiguous=2 recovered_revision=6 winner=cut-0
+TestRaftRestartHistory/seed-41	raft_restart_history_test.go:105: MVCC records=5 r/applied=12
+TestRaftRestartHistory/seed-97	raft_restart_history_test.go:105: seed=97 cut=6 completed=33 ambiguous=2 recovered_revision=9 winner=cut-1
+TestRaftRestartHistory/seed-97	raft_restart_history_test.go:105: MVCC records=8 r/applied=18

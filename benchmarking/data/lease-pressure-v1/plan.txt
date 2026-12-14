@@ -1,0 +1,9 @@
+lease-pressure-v1 1000 3250 6500 9000
+etcd 1
+xetcd 1
+xetcd 2
+etcd 2
+etcd 3
+xetcd 3
+xetcd 4
+etcd 4
