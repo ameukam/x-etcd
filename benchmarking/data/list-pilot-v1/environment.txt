@@ -1,0 +1,16 @@
+ROUNDS=4 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0
+GOMAXPROCS=4 GOMEMLIMIT=default
+list-pilot-v1: 64 keys, 64 unmeasured warmup requests, 1000 measured requests.
+Darwin 25.6.0 arm64
+go version go1.27.5 darwin/arm64
+Python 3.15.3
+hw.ncpu: 10
+hw.memsize: 25769803776
+source=561bd733eb3bf6089254f226ff1b756be3a2557d
+comparator=go.etcd.io/etcd/server/v3@v3.7.3
+comparator_grpc=v1.84.0
+comparator_genproto_api_rpc=v0.0.0-20260921155816-b14227669459
+etcd_sha256=2b7b9b8377f6983657311216dce89dfa1d58e530c647060c3b28ec986a44d08e
+x-etcd_sha256=10b2c475c8cd75ed196321e046ab3b85aedec538c65d9d04003fa93afa5d0b88
+x-etcd-ab_sha256=83a97595cfdfafe72559b7c95c1046508cadc3e1ce68d6b9db947cb54766e096
+private_manifest_sha256=efb1b3085e631d369a1e85aba7285fe66af659bae61e2a83ab0cbe4ac1944a84

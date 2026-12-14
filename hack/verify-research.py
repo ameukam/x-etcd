@@ -16,6 +16,7 @@
 """Check research tables and optionally run their local TLC and Go probes."""
 
 import argparse
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -104,8 +105,30 @@ def check_tables(journal):
     require(tables == [WORKLOADS] * 4, 'expected all nine workloads in each of four historical tables')
 
 
+def check_list_pilot():
+    capture = ROOT / 'benchmarking/data/list-pilot-v1'
+    manifest = (capture / 'sha256').read_bytes()
+    # Freeze this observation set. A different experiment needs a new profile,
+    # not a replacement of individual rounds or changes to the original data.
+    require(sha256(manifest).hexdigest() == '387e3666faab76f02778abd6b904eb0d4677877a96cd187259e42271dee6a891',
+            'isolated LIST pilot manifest changed')
+    for line in manifest.decode().splitlines():
+        digest, name = line.split('  ')
+        require(sha256((capture / name).read_bytes()).hexdigest() == digest,
+                f'isolated LIST pilot checksum mismatch: {name}')
+    replay = subprocess.check_output([sys.executable, '-B', str(ROOT / 'benchmarking/analyze_ab.py'), str(capture)])
+    require(replay == (capture / 'summary.txt').read_bytes(), 'isolated LIST summary differs from replay')
+    article = (ROOT / 'docs/research.md').read_text()
+    for metric in ('p99_ms', 'ops_sec'):
+        match = re.search(rf'^W4 +{metric} paired_median=([0-9.]+) ', replay.decode(), re.M)
+        require(match and f'`{metric}` paired median `{match[1]}`' in article,
+                f'isolated LIST {metric} differs from reported result')
+    print('Replayed all four isolated LIST pairs and checked the reported medians.', flush=True)
+
+
 def required_tests():
     recovery.check_profiles()
+    check_list_pilot()
     for page in ('README.md', 'CONTRIBUTING.md', 'docs/architecture.md', 'docs/model/README.md'):
         rows(ROOT / page)
     journal = rows(ROOT / 'docs/journal.md')

@@ -100,6 +100,25 @@ GOMAXPROCS=4 LIST_PILOT=1 ETCD_BIN="$(command -v etcd)" ./benchmarking/run_ab_et
 
 This protocol controls application write history, not host scheduling, client overhead, compression, implementation-specific storage behavior or background work. It measures the complete client/server path, not Kubernetes API latency or the causal effect of a specific optimization.
 
+### Local LIST observations
+
+The protocol and client were frozen at `561bd733eb3bf6089254f226ff1b756be3a2557d` before collection. Both Go binaries from that checkout reported `vcs.modified=false`. The first validation attempt for that tree failed in `TestRaft3NodeLeaseReplicationAndFailover` with `no leader elected` at its five-second observation limit. The log does not distinguish initial election from re-election. One unchanged gate rerun passed before collection. This unexplained failure remains relevant to reliability; neither run is a pilot observation.
+
+One attempt completed all four pairs on a Darwin arm64 host. Each response carried 128,054 value bytes. All 8,000 measured LISTs passed the snapshot check. The `p99_ms` paired median `0.751817` compares x-etcd with upstream. All four ratios were below one. The secondary `ops_sec` paired median `1.223697` includes the cost of checking each response. The [full summary](../benchmarking/data/list-pilot-v1/summary.txt) gives individual ratios and strata by starting backend.
+
+Only ten observations per run rank above p99. Each measurement window lasted less than half a second. Scheduling and cache effects may dominate windows this short. These observations do not establish an effect at larger sizes or under write load.
+
+The [replay subset](../benchmarking/data/list-pilot-v1/) contains the original client JSON, plan, order, summary, checksums and [selected build and environment fields](../benchmarking/data/list-pilot-v1/environment.txt). It excludes private paths, raw server logs and host-specific telemetry. Check the subset without running a cluster:
+
+```bash
+set -eo pipefail
+capture=benchmarking/data/list-pilot-v1
+(cd "$capture" && shasum -a 256 -c sha256)
+python3 -B benchmarking/analyze_ab.py "$capture" | cmp - "$capture/summary.txt"
+```
+
+The gate checks the frozen manifest, replays the samples and checks the reported medians. It cannot reconstruct the original server executions or certify the measurements independently.
+
 ## Publication decision
 
 The software is [Apache-2.0](../LICENSE); use [CITATION.cff](../CITATION.cff) for software credit. Confirm human contributions, author consent, conflicts, funding, third-party rights, dataset permissions and the manuscript license separately. Remove identifiers, private infrastructure details and local paths from materials for anonymous review as permitted by the venue. Keep the unredacted evidence private. Obtain approval before uploading anything. A public project name, commit history and ORCID can identify the authors.

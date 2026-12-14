@@ -1,0 +1,7 @@
+Isolated LIST pilot only: 128054 value bytes, dataset a9c8379b95f8df60914020688d9b317083b8137619965d388355b9828a6e1ef2
+4 paired rounds. First: etcd in odd rounds, xetcd in even rounds.
+Within-round nearest rank. Ratios: xetcd/etcd; higher rate and lower p99 are better.
+W4  etcd  median 2499.193 completed_list/s request_to_response p50=0.365ms p99=0.718ms attempts=[1000, 1000, 1000, 1000] ops=[1000, 1000, 1000, 1000] errors=[0, 0, 0, 0] overload=[0, 0, 0, 0]
+W4  xetcd median 3037.857 completed_list/s request_to_response p50=0.308ms p99=0.538ms attempts=[1000, 1000, 1000, 1000] ops=[1000, 1000, 1000, 1000] errors=[0, 0, 0, 0] overload=[0, 0, 0, 0]
+W4  ops_sec paired_median=1.223697 etcd_first=1.269206 xetcd_first=1.219946 ratios=[1.3989660059380862, 1.131944382837988, 1.1394468154843236, 1.3079471108140097]
+W4  p99_ms paired_median=0.751817 etcd_first=0.760715 xetcd_first=0.751817 ratios=[0.6917671804231589, 0.7685138974675726, 0.829663598047714, 0.7351203439052256]

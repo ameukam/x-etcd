@@ -23,7 +23,7 @@ If you already have hooks, integrate the checks instead of overriding them. Othe
 git config --local core.hooksPath .githooks
 ```
 
-- `python3 -B hack/verify-research.py` checks the working documents and model configurations without executing TLC or Go tests or issuing a receipt.
+- `python3 -B hack/verify-research.py` checks the working documents, model configurations and [isolated LIST replay](docs/research.md#local-list-observations) without executing TLC or Go tests or issuing a receipt. Never substitute a new run for a frozen observation.
 - For a working-tree run, set `TLA_JAR`, put `java` on `PATH`, provide the native include and library paths for cgo and run `GOPROXY=off GONOPROXY=none GOTOOLCHAIN=local GOWORK=off python3 -B hack/verify-research.py --run "$(mktemp -d)/tests.jsonl"`. Use a fresh directory each time. This does not issue a receipt.
 - `./hack/check-commit.sh` checks the exact staged tree. Commit, automatic merge and `git am` hooks run this gate. It validates CFF, checks links and the journal tables, runs the [selected race-enabled tests](docs/research.md), and requires an actual pass for every listed test. Toolchain and module downloads are disabled during the run. Only execute trusted snapshots. The hooks are not a sandbox.
 - `./hack/check-commit.sh REVISION` validates an already reviewed revision. The push hook requires local passing receipts for every outgoing tree after the [pre-gate history](https://github.com/ameukam/x-etcd/commit/16a5bb57eb310d150ee339970e7667410432d317), including intermediate commits. It never runs historical code. Identical trees share a receipt. A local hook is bypassable, not an attestation from a reviewer.

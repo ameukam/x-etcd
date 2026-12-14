@@ -1,0 +1,9 @@
+list-pilot-v1
+etcd 1
+xetcd 1
+xetcd 2
+etcd 2
+etcd 3
+xetcd 3
+xetcd 4
+etcd 4
