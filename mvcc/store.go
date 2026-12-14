@@ -1151,6 +1151,9 @@ type revEvents struct {
 }
 
 func (wb *writeBatch) rollback(from int) {
+	// A comparison may have cached an entry this rollback removes. Replay
+	// must look it up again, or a Put can update a detached index entry.
+	wb.hintKI = nil
 	for i := len(wb.undos) - 1; i >= from; i-- {
 		u := wb.undos[i]
 		if u.tombstone {

@@ -12,6 +12,53 @@ import (
 	"github.com/ameukam/x-etcd/storage"
 )
 
+func TestApplyBatchInsertThenCompare(t *testing.T) {
+	for _, match := range []bool{false, true} {
+		t.Run(fmt.Sprintf("match=%t", match), func(t *testing.T) {
+			be := storage.NewMemory()
+			defer be.Close()
+			s, err := mvcc.Open(be)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := []byte("/register")
+			first := s.Rev() + 1
+			compare, wantRev, wantValue := first-1, first, "first"
+			if match {
+				compare, wantRev, wantValue = first, first+1, "second"
+			}
+			txn := &pb.TxnRequest{
+				Compare: []*pb.Compare{{Key: key, Target: pb.Compare_MOD, Result: pb.Compare_EQUAL,
+					TargetUnion: &pb.Compare_ModRevision{ModRevision: compare}}},
+				Success: []*pb.RequestOp{{Request: &pb.RequestOp_RequestPut{
+					RequestPut: &pb.PutRequest{Key: key, Value: []byte("second")},
+				}}},
+			}
+			results, err := s.ApplyBatch([]mvcc.BatchOp{
+				{Put: &pb.PutRequest{Key: key, Value: []byte("first")}},
+				{Txn: txn},
+			})
+			if err != nil || results[0].Err != nil || results[1].Err != nil {
+				t.Fatalf("batch: %+v, %v", results, err)
+			}
+			if results[1].Resp.(*pb.TxnResponse).Succeeded != match || results[1].Rev != wantRev {
+				t.Errorf("compare after insert: %+v, want matched=%t revision=%d", results[1], match, wantRev)
+			}
+			reopened, err := mvcc.Open(be)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, store := range map[string]*mvcc.Store{"live": s, "reopened": reopened} {
+				got, rev, err := store.Range(&pb.RangeRequest{Key: key})
+				if err != nil || rev != wantRev || len(got.Kvs) != 1 || string(got.Kvs[0].Value) != wantValue ||
+					got.Kvs[0].CreateRevision != first || got.Kvs[0].ModRevision != wantRev {
+					t.Errorf("%s read: %+v revision=%d err=%v, want %q at %d", name, got, rev, err, wantValue, wantRev)
+				}
+			}
+		})
+	}
+}
+
 func TestMVCCInlinePromotionCompactionAndHashKV(t *testing.T) {
 	be := storage.NewMemory()
 	st, err := mvcc.Open(be)
