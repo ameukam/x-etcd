@@ -5,11 +5,12 @@
       "evidence": ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "C3", "C6", "C7", "C9", "C10"],
       "models": ["Recovery", "Held", "Replay"],
       "contrast": ["EarlyCommit", "EarlyTrim", "Reuse", "SplitMarker", "MissingWitness", "LostPut"],
-      "limit": "One follower Put, selected file prefixes and three single-voter process cuts. No full refinement mapping or machine power-loss claim."
+      "data": ["zonal-v1"],
+      "limit": "Selected file, checkpoint and process cuts, including four whole-cluster process restarts across both builds. No full refinement mapping or machine power-loss claim."
     },
     "Q2": {
       "evidence": ["I8", "C1", "C2", "C3", "C4", "C9", "C11", "C12"],
-      "data": ["storage-v1"],
+      "data": ["storage-v1", "zonal-v1"],
       "storage": {
         "protocol": "docs/compatibility.md",
         "capture": "benchmarking/data/storage-v1",
@@ -27,7 +28,16 @@
       "contrast": [],
       "protocol": "docs/list-paired.md",
       "challenge": "docs/robustness.md",
-      "data": ["list-pilot-v1", "list-paired-v1", "list-repeat-v1-s1", "list-repeat-v1-s2", "lease-pressure-v1", "headroom-v1", "pulse-v1", "arena-v1"],
+      "data": ["list-pilot-v1", "list-paired-v1", "list-repeat-v1-s1", "list-repeat-v1-s2", "lease-pressure-v1", "headroom-v1", "pulse-v1", "arena-v1", "zonal-v1"],
+      "zonal": {
+        "protocol": "docs/zonal.md",
+        "registered": "58031947a5fb6d13d410909b3c3de66a6160cb60",
+        "workload": "b171e3546dca8dba1342f89950aca89d27888dad",
+        "source": "a82dd2f3dc6c09a47072f32c854e3e77a1c2de94",
+        "capture": "benchmarking/data/zonal-v1",
+        "manifest_sha256": "f4d9b0f67dbd231683cb6250a9fa26bd781afdb4b28199b2e63746b51e30e2bf",
+        "replay": "python3 -B benchmarking/zonal_report.py benchmarking/data/zonal-v1"
+      },
       "arena": {
         "protocol": "docs/arena.md",
         "registered": "f1dbf365ed1234920f86d4892a48c6c0c83b543a",
@@ -74,7 +84,7 @@
         "primary": "p99_ms",
         "decision": "xetcd_lower"
       },
-      "limit": "Single-host studies with short windows. Keep development and S3NS runs separate. No established independence, general performance claim or CPU recommendation."
+      "limit": "Keep single-host and three-zone studies separate. One 60-second control missed offers: no paired sustained latency inference. No established independence, general performance claim or CPU recommendation."
     },
     "Q4": {
       "evidence": ["C5", "C8", "C13"],
@@ -82,7 +92,7 @@
       "contrast": ["ElectionLostVote", "ElectionSplit", "ElectionDeadline", "ElectionStatus", "NoGrant",
                    "MembershipSkip", "MembershipMinority", "MembershipForget", "MembershipEarly",
                    "MembershipIsolated", "MembershipAbandon"],
-      "data": ["lease-election-v1"],
+      "data": ["lease-election-v1", "zonal-v1"],
       "limit": "Controlled message delivery and loopback observations do not explain a historical timeout. The serialized membership model does not prove the RPC controller implements that policy."
     }
   }

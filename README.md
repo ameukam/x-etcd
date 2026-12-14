@@ -1,12 +1,12 @@
 # x-etcd
 
-`x-etcd` is an etcd v3 wire-compatible distributed key-value store designed for large-scale Kubernetes clusters (targeting 65k+ nodes and 20–100 KB objects) with pluggable storage engines (`pebble`, `badger`, `rocksdb`, `gcs`, `spanner`, `memory`), a dedicated CRC32C-framed Raft WAL, and in-tree zero-reflection API/client packages.
+`x-etcd` is a research key-value store that implements selected etcd v3 contracts for Kubernetes. Its design targets 65,000 nodes and 20–100 KB objects. Neither full compatibility nor that scale has been demonstrated.
 
 ## Highlights
 
 - **etcd v3 Wire Compatibility**: In-tree VTProtobuf API and P2C EWMA client (`internal/api/`, `internal/client/`) supporting KV, Watch, Lease, Auth, Cluster, Maintenance, `RangeStream`, `DistinctLeaseExpiryRevs`, adaptive Snappy compression, and KEP-4578 feature gates.
 - **Decoupled Consensus & Dedicated WAL (`server/raft.go`, `server/raft_wal.go`)**: `go.etcd.io/raft/v3` with non-blocking `applyQueue` + dedicated `applyLoop`, persist-aware group commit, priority peer heartbeats, lazy on-demand MVCC snapshots, and a 16 MiB preallocated CRC32C-framed Raft WAL (`walRecReady`, `walRecSnapshot` vs `walRecCompact`, contiguous-prefix GC, `verifyAllZeroTail`).
-- **Decoupled MVCC (`mvcc/store.go`)**: Revisioned B-tree with `writeMu -> mu` lock decoupling so concurrent `Range`/`RangeStream` readers do not block on `storage.Backend.Batch` I/O, plus single-pass 1 MiB pooled `RangeResponse.MarshalChunked`.
+- **MVCC (`mvcc/store.go`)**: Revisioned B-tree with staged writes and pooled `RangeResponse.MarshalChunked`. Reads can overlap ordinary write I/O. [Advancing compaction](docs/storage-bounds.md) excludes readers until the delete batch succeeds or fails.
 - **Pluggable Storage Backends (`storage/`)**: Local LSM engines (`pebble`, `badger`, `rocksdb`) with Raft-mode `NoSyncBatcher` + sync-before-compact durability, plus cloud-native `spanner` and conditional-append `gcs` backends.
 
 ## Quick Start
@@ -35,6 +35,8 @@ The [trace experiment](docs/model/Replay.md) checks observed Raft actions and re
 The [blocked LIST comparison](docs/list-paired.md) reports paired tail latency, completion rate and memory tradeoffs on fresh three-member loopback clusters. The [crossover](docs/robustness.md) changes server parallelism and exchanges trial order. [Replay both sessions](docs/robustness.md#offline-artifact-check) without starting a server.
 
 The [restart and pressure protocol](docs/pressure.md) separates Kubernetes storage compatibility, process recovery and the 6,500 writes/s hypothesis.
+
+The [single-guest S3NS comparison](docs/arena.md) and its [mechanism analysis](docs/mechanisms.md) precede a separate [three-zone comparison](docs/zonal.md) with process faults and a real kube-apiserver. The [membership model](docs/model/Membership.md), [storage cuts](docs/storage-bounds.md) and [Kubernetes storage suite](docs/compatibility.md) describe distinct guarantees. Use homogeneous fresh clusters: the lease fix changes how invalid commands apply, not how existing logs are migrated.
 
 - **[Research & Engineering Journal (`docs/journal.md`)](docs/journal.md)**: Proposed crash-durability invariants (`I1`–`I8`), chronological engineering log, historical 3-node HA Raft A/B results vs upstream `etcd v3.7.4`, verification matrix, threats to validity, and open research questions.
 - **[Architecture Overview (`docs/architecture.md`)](docs/architecture.md)**: Subsystem summary and repository layout.

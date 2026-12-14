@@ -44,9 +44,9 @@ def outcomes(slots):
                 missed=sum(a == 0 for a, _, _ in slots), errors=sum(a == -1 for a, _, _ in slots))
 
 
-def check_stream(r, prefix, rate):
+def check_stream(r, prefix, rate, seconds=5):
     slots = r[prefix+'slots_us']
-    require(len(slots) == 5 * rate, 'missing offered slots')
+    require(len(slots) == seconds * rate, 'missing offered slots')
     for i, (arrival, lag, rpc) in enumerate(slots):
         if arrival <= 0:
             require(arrival in (-1, 0) and lag == rpc == 0, 'bad failure marker')
@@ -57,7 +57,7 @@ def check_stream(r, prefix, rate):
         require(arrival <= r['elapsed_us'] - i*1000000//rate, 'completion after drain')
     for key, n in outcomes(slots).items():
         require(r[prefix+key] == n, f'{prefix}{key} does not match slots')
-    require(len(r[prefix+'seconds']) == 5, 'wrong number of seconds')
+    require(len(r[prefix+'seconds']) == seconds, 'wrong number of seconds')
     for i, second in enumerate(r[prefix+'seconds']):
         part = slots[i*rate:(i+1)*rate]
         p99 = ranks(a for a, _, _ in part if a > 0)['p99']
@@ -66,8 +66,8 @@ def check_stream(r, prefix, rate):
         require(r[metric+'_us'] == ranks(s[i] for s in slots if s[0] > 0), f'incorrect {metric} quantiles')
 
 
-def delivered(r, rate):
-    return (r['ok'] == r['offered'] == 5*rate and r['list_ok'] == r['list_offered'] == 50
+def delivered(r, rate, seconds=5):
+    return (r['ok'] == r['offered'] == seconds*rate and r['list_ok'] == r['list_offered'] == 10*seconds
             and r['audited'] == 1024 and r['ok']*100_000_000 >= 99*rate*r['elapsed_us'])
 
 

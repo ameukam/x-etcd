@@ -327,6 +327,23 @@ def check_arena(study):
     print('Replayed both S3NS blocks, including all scheduled slots, operation samples, faults and costs.', flush=True)
 
 
+def check_zonal(study):
+    script = 'benchmarking/zonal_report.py'
+    require(study['protocol'] == 'docs/zonal.md' and study['capture'] == 'benchmarking/data/zonal-v1'
+            and study['replay'] == f"python3 -B {script} {study['capture']}", 'three-zone protocol')
+    capture = frozen_capture('zonal-v1', study['manifest_sha256'])
+    article = (ROOT / study['protocol']).read_bytes()
+    build = (capture / 'build-info.txt').read_text()
+    require(all(study[k].encode() in article for k in ('registered', 'workload', 'source', 'manifest_sha256'))
+            and build.count('vcs.revision=' + study['source']) == build.count('vcs.modified=false') == 3
+            and build.count(': go1.27.5\n') == build.count('GOOS=linux') == build.count('GOARCH=amd64')
+            == build.count('CGO_ENABLED=0') == 5
+            and build.count('mod\tgo.etcd.io/etcd/server/v3\tv3.7.3') == 2, 'three-zone provenance')
+    replay = subprocess.check_output([sys.executable, '-B', str(ROOT / script), str(capture)])
+    require(b'<!-- replay:start -->\n' + replay + b'<!-- replay:end -->' in article, 'three-zone results differ')
+    print('Replayed both three-zone blocks, faults and API server histories.', flush=True)
+
+
 def check_registry(claims):
     registry = json.loads((ROOT / 'docs/claims.json').read_text())
     text = (ROOT / 'docs/research.md').read_text().split('## Questions and evidence\n')[1].split('\n## ')[0]
@@ -344,6 +361,7 @@ def check_registry(claims):
     check_crossover(registry['questions']['Q3'])
     check_pressure(registry['questions']['Q3']['pressure'], restart)
     check_arena(registry['questions']['Q3']['arena'])
+    check_zonal(registry['questions']['Q3']['zonal'])
     storage = restart['storage']
     require(storage['protocol'] == 'docs/compatibility.md' and storage['capture'] == 'benchmarking/data/storage-v1',
             'changed adapter protocol')
@@ -377,7 +395,7 @@ def check_registry(claims):
     require(linked == claims.keys() and profiles == recovery.PROFILES.keys(), 'incomplete claim or profile links')
     require(datasets == {'lease-election-v1', 'list-pilot-v1', 'list-paired-v1',
                          'list-repeat-v1-s1', 'list-repeat-v1-s2', 'lease-pressure-v1', 'headroom-v1', 'pulse-v1',
-                         'arena-v1', 'storage-v1'},
+                         'arena-v1', 'storage-v1', 'zonal-v1'},
             'incorrect frozen datasets')
     registry['claims'] = claims
     return registry

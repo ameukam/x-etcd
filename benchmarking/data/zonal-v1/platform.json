@@ -1,0 +1,46 @@
+[
+  {
+    "guest": 2,
+    "zone": "u-france-east1-a",
+    "machine": "c4-standard-4",
+    "disk": "hyperdisk-balanced",
+    "size_gb": 40,
+    "iops": 3240,
+    "throughput": 200,
+    "external_ips": 0,
+    "created": "2026-12-14T11:55:28.600-08:00"
+  },
+  {
+    "guest": 3,
+    "zone": "u-france-east1-b",
+    "machine": "c4-standard-4",
+    "disk": "hyperdisk-balanced",
+    "size_gb": 40,
+    "iops": 3240,
+    "throughput": 200,
+    "external_ips": 0,
+    "created": "2026-12-14T11:55:27.999-08:00"
+  },
+  {
+    "guest": 4,
+    "zone": "u-france-east1-c",
+    "machine": "c4-standard-4",
+    "disk": "hyperdisk-balanced",
+    "size_gb": 40,
+    "iops": 3240,
+    "throughput": 200,
+    "external_ips": 0,
+    "created": "2026-12-14T11:55:28.167-08:00"
+  },
+  {
+    "guest": 5,
+    "zone": "u-france-east1-a",
+    "machine": "c4-standard-4",
+    "disk": "hyperdisk-balanced",
+    "size_gb": 40,
+    "iops": 3240,
+    "throughput": 200,
+    "external_ips": 0,
+    "created": "2026-12-14T11:55:26.896-08:00"
+  }
+]

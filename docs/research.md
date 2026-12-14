@@ -12,6 +12,8 @@
 
 [The S3NS crossover](arena.md) extends Q3 on a separate Linux guest. It compares both implementations at fixed arrival schedules and excludes incomplete delivery from latency and cost comparisons. Do not pool it with the development-host measurements.
 
+[The three-zone crossover](zonal.md) tests fixed-load delivery (Q3), process recovery (Q1), API behavior and ambiguous writes (Q2), and quorum loss (Q4). It uses a different revision, topology and machine allocation. Do not attribute differences between studies to network latency alone. The preregistered primary endpoint is complete service, not the latency of the subset that returned.
+
 ## Local evidence matrix
 
 These are executable probes for the [journal's proposed invariants](journal.md), not proofs. Each row names the exact Go package and top-level tests required by the [local gate](../hack/check-commit.sh). The last column names a limit or an additional experiment. A missing, skipped or failing probe cannot count as a pass.
