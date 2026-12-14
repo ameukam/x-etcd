@@ -1929,8 +1929,10 @@ func (s *Store) CompactWithOp(rev int64, extraOp *storage.WriteOp) (int64, error
 		return curRev, nil
 	}
 
-	// Plan delete ops read-only so backend.Batch runs outside s.mu and failed batches
-	// leave s.tree and s.compactRev completely untouched.
+	// Unlike a Put, this batch deletes records that readers of the old
+	// index still need. Keep readers out through commit and publication:
+	// exposing rev before a failed batch would report a false ErrCompacted.
+	defer s.mu.Unlock()
 	var ops []storage.WriteOp
 	s.tree.Ascend(func(ki *keyIndex) bool {
 		for _, r := range ki.compactPlan(rev) {
@@ -1941,8 +1943,6 @@ func (s *Store) CompactWithOp(rev int64, extraOp *storage.WriteOp) (int64, error
 		}
 		return true
 	})
-	s.compactRev = rev
-	s.mu.Unlock()
 
 	ops = append(ops,
 		storage.WriteOp{
@@ -1960,13 +1960,10 @@ func (s *Store) CompactWithOp(rev int64, extraOp *storage.WriteOp) (int64, error
 		ops = append(ops, *extraOp)
 	}
 	if err := s.commitBatch(ops); err != nil {
-		s.mu.Lock()
-		s.compactRev = curCompact
-		s.mu.Unlock()
 		return curRev, &BackendError{Err: err}
 	}
 
-	s.mu.Lock()
+	s.compactRev = rev
 	var emptyKeys []*keyIndex
 	s.tree.Ascend(func(ki *keyIndex) bool {
 		if _, empty := ki.compact(rev); empty {
@@ -1978,7 +1975,6 @@ func (s *Store) CompactWithOp(rev int64, extraOp *storage.WriteOp) (int64, error
 		s.tree.Delete(ki)
 	}
 	s.liveSnap.Store(nil)
-	s.mu.Unlock()
 	return curRev, nil
 }
 
