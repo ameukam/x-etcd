@@ -2,6 +2,7 @@
 # Disposable loopback clusters. Run from the repository root, e.g.:
 # RESULTS_DIR="$PWD/new-results" ROUNDS=4 W4_SAMPLES=2000 W5_WRITE_RATE=1000 ./benchmarking/run_ab_etcd.sh
 # SMOKE=1 ROUNDS=2 W5_WRITE_RATE=32 ./benchmarking/run_ab_etcd.sh  # not research data
+# PRESSURE=1 RESULTS_DIR="$PWD/pressure-results" ./benchmarking/run_ab_etcd.sh
 set -euo pipefail
 umask 077
 
@@ -9,13 +10,22 @@ LIST_PILOT=${LIST_PILOT-0}
 LIST_STUDY=${LIST_STUDY-0}
 LIST_REPEAT=${LIST_REPEAT-0}
 SMOKE=${SMOKE-0}
-if [[ ! $LIST_PILOT =~ ^[01]$ || ! $LIST_STUDY =~ ^[01]$ || ! $SMOKE =~ ^[01]$ || ! $LIST_REPEAT =~ ^[012]$ ]] ||
-   ((LIST_PILOT + LIST_STUDY + SMOKE + (LIST_REPEAT != 0) > 1)); then
-  echo 'error: LIST_PILOT=0|1, LIST_STUDY=0|1, LIST_REPEAT=0|1|2 and SMOKE=0|1 are mutually exclusive' >&2
+PRESSURE=${PRESSURE-0}
+if [[ ! $LIST_PILOT =~ ^[01]$ || ! $LIST_STUDY =~ ^[01]$ || ! $SMOKE =~ ^[01]$ || ! $LIST_REPEAT =~ ^[012]$ || ! $PRESSURE =~ ^[01]$ ]] ||
+   ((LIST_PILOT + LIST_STUDY + SMOKE + PRESSURE + (LIST_REPEAT != 0) > 1)); then
+  echo 'error: LIST_PILOT=0|1, LIST_STUDY=0|1, LIST_REPEAT=0|1|2, PRESSURE=0|1 and SMOKE=0|1 are mutually exclusive' >&2
   exit 2
 fi
 list_profile=''
-if [[ $LIST_PILOT == 1 || $LIST_STUDY == 1 || $LIST_REPEAT != 0 ]]; then
+if [[ $PRESSURE == 1 ]]; then
+  if [[ -n ${ROUNDS+x} || -n ${W4_SAMPLES+x} || -n ${W5_WRITE_RATE+x} || ${GOMAXPROCS-4} != 4 || -n ${GOMEMLIMIT:-} ]]; then
+    echo 'error: PRESSURE requires GOMAXPROCS=4, default GOMEMLIMIT and no workload overrides' >&2
+    exit 2
+  fi
+  export GOMAXPROCS=4 GOPROXY=off GONOPROXY=none GOTOOLCHAIN=local GOWORK=off
+  pressure_rates=(1000 3250 6500 9000)
+  ROUNDS=${#pressure_rates[@]}
+elif [[ $LIST_PILOT == 1 || $LIST_STUDY == 1 || $LIST_REPEAT != 0 ]]; then
   if [[ -n ${ROUNDS+x} || -n ${W4_SAMPLES+x} || -n ${W5_WRITE_RATE+x} ]]; then
     echo 'error: fixed LIST profiles do not allow workload overrides' >&2
     exit 2
@@ -50,10 +60,10 @@ else
   W4_SAMPLES=${W4_SAMPLES:-2000}
   W5_WRITE_RATE=${W5_WRITE_RATE:-1000}
 fi
-if [[ ! $ROUNDS =~ ^[1-9][0-9]?$ || $ROUNDS -gt 30 ||
+if [[ $PRESSURE == 0 ]] && { [[ ! $ROUNDS =~ ^[1-9][0-9]?$ || $ROUNDS -gt 30 ||
       (-z $list_profile && ! $W5_WRITE_RATE =~ ^[1-9][0-9]{0,6}$) || $W5_WRITE_RATE -gt 1000000 ||
       ! $W4_SAMPLES =~ ^[1-9][0-9]*$ || ($SMOKE == 0 && $W4_SAMPLES -lt 1000) ]] ||
-   ((ROUNDS % 2 && !(SMOKE && ROUNDS == 1))); then
+   ((ROUNDS % 2 && !(SMOKE && ROUNDS == 1))); }; then
   echo 'error: ROUNDS must be even (2..30; 1 allowed for smoke), SMOKE=0|1 W5_WRITE_RATE=1..1000000 W4_SAMPLES>=1000 (>=1 for smoke)' >&2
   exit 2
 fi
@@ -124,10 +134,12 @@ scrape_summary() {
 
 printf 'started=%s\n' "$(date -u +%FT%TZ)" >"$RESULTS_DIR/status.txt"
 cp "$0" "$RESULTS_DIR/runner.sh"
-cp benchmarking/analyze_ab.py "$RESULTS_DIR/"
+if [[ $PRESSURE == 0 ]]; then cp benchmarking/analyze_ab.py "$RESULTS_DIR/"; fi
 # Record the complete schedule before building or starting either cluster.
 {
-  if [[ -n $list_profile ]]; then
+  if [[ $PRESSURE == 1 ]]; then
+    echo "lease-pressure-v1 ${pressure_rates[*]}"
+  elif [[ -n $list_profile ]]; then
     echo "$list_profile"
   else
     printf '%s %s %s %s\n' "$ROUNDS" "$SMOKE" "$W4_SAMPLES" "$W5_WRITE_RATE"
@@ -141,7 +153,7 @@ cp benchmarking/analyze_ab.py "$RESULTS_DIR/"
     fi
   done
 } >"$RESULTS_DIR/plan.txt"
-if [[ $LIST_REPEAT != 0 ]]; then
+if [[ $LIST_REPEAT != 0 || $PRESSURE == 1 ]]; then
   # Pin before even invoking the comparator for --version.
   digest=$(shasum -a 256 <"$ETCD_BIN")
   etcd_sha256=${digest%% *}
@@ -151,7 +163,12 @@ if [[ $LIST_REPEAT != 0 ]]; then
   fi
 fi
 {
-  printf 'ROUNDS=%s SMOKE=%s W4_SAMPLES=%s W5_WRITE_RATE=%s\n' "$ROUNDS" "$SMOKE" "$W4_SAMPLES" "$W5_WRITE_RATE"
+  if [[ $PRESSURE == 1 ]]; then
+    echo "PRESSURE=1 ROUNDS=$ROUNDS rates=${pressure_rates[*]}"
+    echo "etcd_sha256=$etcd_sha256"
+  else
+    printf 'ROUNDS=%s SMOKE=%s W4_SAMPLES=%s W5_WRITE_RATE=%s\n' "$ROUNDS" "$SMOKE" "$W4_SAMPLES" "$W5_WRITE_RATE"
+  fi
   printf 'GOMAXPROCS=%s GOMEMLIMIT=%s\n' "${GOMAXPROCS:-default}" "${GOMEMLIMIT:-default}"
   if [[ $LIST_REPEAT != 0 ]]; then
     echo "etcd_sha256=$etcd_sha256"
@@ -243,7 +260,9 @@ PY
     fi
   done
   client=("$AB_BIN" --label="$label" --endpoints="$endpoints")
-  if [[ -n $list_profile ]]; then
+  if [[ $PRESSURE == 1 ]]; then
+    client+=(--pressure-rate="${pressure_rates[$2-1]}")
+  elif [[ -n $list_profile ]]; then
     client+=(--list-pilot)
   else
     client+=(--w4-samples="$W4_SAMPLES" --w5-write-rate="$W5_WRITE_RATE")
@@ -278,4 +297,6 @@ PY
   done
 } 3<"$RESULTS_DIR/plan.txt"
 
-python3 -B benchmarking/analyze_ab.py "$RESULTS_DIR" | tee "$RESULTS_DIR/summary.txt"
+if [[ $PRESSURE == 0 ]]; then
+  python3 -B benchmarking/analyze_ab.py "$RESULTS_DIR" | tee "$RESULTS_DIR/summary.txt"
+fi

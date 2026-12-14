@@ -18,6 +18,7 @@
 import argparse
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 from statistics import correlation, median
@@ -252,6 +253,10 @@ def check_registry(claims):
     require(registry['format'] == 1 and set(registry['questions']) == set(questions),
             'question registry differs from research protocol')
     linked, profiles, datasets = set(), set(), set()
+    restart = registry['questions']['Q2']
+    require(restart['restartSeeds'] == [17, 41, 97] and restart['protocol'] == 'docs/pressure.md',
+            'unexpected restart experiment')
+    rows(ROOT / restart['protocol'])
     require(registry['questions']['Q3']['protocol'] == 'docs/list-paired.md', 'missing LIST protocol')
     check_list_study(registry['questions']['Q3'])
     require(registry['questions']['Q3']['challenge'] == 'docs/robustness.md', 'missing crossover protocol')
@@ -298,7 +303,7 @@ def required_tests():
             require(re.fullmatch(r'`Test\w+`', name), f'{row[0]}: invalid probe {name}')
             evidence[row[0]]['tests'].append(name.strip('`'))
             tests.add((row[1], name.strip('`')))
-    require(evidence.keys() == INVARIANTS | {f'C{i}' for i in range(1, 9)} | {'M4', 'M5', 'M6'},
+    require(evidence.keys() == INVARIANTS | {f'C{i}' for i in range(1, 10)} | {'M4', 'M5', 'M6', 'M7'},
             'incomplete research evidence matrix')
     print(f'Checked I1–I8, 36 historical rows and {len(tests)} required test names.', flush=True)
     return tests, check_registry(evidence)
@@ -341,8 +346,43 @@ def collect_traces(output, tests):
                  'incoming/last-byte', 'incoming/complete', 'append/torn', 'append/complete'}
     required = tests | {('server', f'TestRaftSnapshotCuts/{name}') for name in snapshots}
     required.update(('server', f'TestRaftCrashWindows/{name}') for name in cuts)
+    required.update(('server', f'TestRaftRestartHistory/seed-{seed}') for seed in (17, 41, 97))
+    required.update(('mvcc', f'TestApplyBatchInsertThenCompare/match={value}') for value in ('true', 'false'))
     require(not required - passed, f'missing or skipped tests: {sorted(required - passed)}')
     recovery.observations(output.parent, events, cuts)
+
+
+ADAPTER_CASES = {
+    'RunTestGuaranteedUpdate', 'RunTestGuaranteedUpdateWithTTL',
+    'RunTestGuaranteedUpdateChecksStoredData', 'RunTestGuaranteedUpdateWithConflict',
+    'RunTestGuaranteedUpdateWithSuggestionAndConflict', 'ClientRevisionConflict',
+}
+
+
+def adapter_results(path):
+    suite = 'TestUpstreamGuaranteedUpdateSuite'
+    passed = []
+    with path.open() as stream:
+        for line in stream:
+            event = json.loads(line)
+            name = event.get('Test', '')
+            require(event['Action'] not in ('skip', 'fail'), f'{path.name}: {name} did not pass')
+            if event['Action'] == 'pass' and name.startswith(suite + '/') and name.count('/') == 1:
+                passed.append(name.split('/')[1])
+    require(sorted(passed) == sorted(ADAPTER_CASES), f'{path.name}: incomplete storage contract')
+    return passed
+
+
+def run_adapter(directory):
+    command = ['go', 'test', '-mod=readonly', '-json', '-count=1',
+               '-run', '^TestUpstreamGuaranteedUpdateSuite$', '.']
+    output = directory / 'kubernetes.jsonl'
+    # Always build this snapshot. An inherited binary may contain different code.
+    env = os.environ.copy()
+    env.pop('XETCD_BIN', None)
+    with output.open('x') as stream:
+        subprocess.run(command, cwd=ROOT / 'tools/k8s-conformance', env=env, stdout=stream, check=True)
+    return dict(command=command, module='tools/k8s-conformance', log=output.name, passed=adapter_results(output))
 
 
 if __name__ == '__main__':
@@ -353,6 +393,7 @@ if __name__ == '__main__':
         probes, registry = required_tests()
         if args.run:
             registry['command'] = run_tests(probes, args.run)
+            registry['adapter'] = run_adapter(args.run.parent)
             registry['tests'] = args.run.name
             registry['observations'] = 'Observations.tla'
             registry['witnesses'] = 'counterexamples.json'

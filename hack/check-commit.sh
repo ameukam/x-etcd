@@ -69,7 +69,8 @@ printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
         if [ -f docs/claims.json ]; then
             shasum -a 256 go.mod go.sum hack/*.py docs/claims.json docs/*.md \
                 docs/model/*.md server/*.go benchmarking/*.py benchmarking/run_ab_etcd.sh \
-                cmd/x-etcd-ab/*.go benchmarking/data/*/sha256 >>"$run/inputs.txt"
+                cmd/x-etcd-ab/*.go mvcc/*.go tools/k8s-conformance/*.go tools/k8s-conformance/go.* \
+                benchmarking/data/*/sha256 >>"$run/inputs.txt"
         fi
     fi
     {

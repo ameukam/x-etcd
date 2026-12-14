@@ -2,6 +2,7 @@ package k8sconformance
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"net"
 	"os"
@@ -62,8 +63,13 @@ func freePort(t *testing.T) int {
 	return port
 }
 
-func xetcdBinary(t *testing.T) string {
+var etcdControl = flag.String("etcd-control", "", "use this upstream etcd binary instead of x-etcd")
+
+func storeBinary(t *testing.T) string {
 	t.Helper()
+	if *etcdControl != "" {
+		return *etcdControl
+	}
 	if bin := os.Getenv("XETCD_BIN"); bin != "" {
 		return bin
 	}
@@ -90,14 +96,22 @@ func checkStoredKey(cli *clientv3.Client, prefix string) storagetesting.KeyValid
 	}
 }
 
-func startXEtcdStore(t *testing.T, bin string) (context.Context, *wrapStore, *kubernetes.Client) {
+func startStore(t *testing.T, bin string) (context.Context, *wrapStore, *kubernetes.Client) {
 	t.Helper()
 	port := freePort(t)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	dataDir := filepath.Join(t.TempDir(), "pebble")
-	cmd := exec.Command(bin, "--backend=pebble", "--data-dir="+dataDir, "--listen-client-urls="+addr)
+	args := []string{"--backend=pebble", "--data-dir=" + dataDir, "--listen-client-urls=" + addr}
+	if *etcdControl != "" {
+		peer := fmt.Sprintf("http://127.0.0.1:%d", freePort(t))
+		args = []string{"--data-dir=" + dataDir, "--listen-client-urls=http://" + addr,
+			"--advertise-client-urls=http://" + addr, "--listen-peer-urls=" + peer,
+			"--initial-advertise-peer-urls=" + peer, "--initial-cluster=default=" + peer}
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start x-etcd: %v", err)
+		t.Fatalf("start %s: %v", bin, err)
 	}
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
@@ -121,7 +135,7 @@ func startXEtcdStore(t *testing.T, bin string) (context.Context, *wrapStore, *ku
 		time.Sleep(50 * time.Millisecond)
 	}
 	if kcli == nil {
-		t.Fatalf("failed to connect to x-etcd at %s: %v", addr, err)
+		t.Fatalf("failed to connect to %s at %s: %v", bin, addr, err)
 	}
 	t.Cleanup(func() { _ = kcli.Close() })
 
@@ -153,30 +167,63 @@ func startXEtcdStore(t *testing.T, bin string) (context.Context, *wrapStore, *ku
 	return context.Background(), &wrapStore{Interface: s, mt: mt}, kcli
 }
 
-// TestUpstreamGuaranteedUpdateSuite runs all 5 upstream k8s.io/apiserver@v0.37.0
-// RunTestGuaranteedUpdate* CAS conformance suites against a live single-node x-etcd
-// Pebble server via go.etcd.io/etcd/client/v3@v3.7.3 and etcd3.New (prefix="/registry",
-// resourcePrefix="/pods").
+// Both backends run the same five upstream storage cases and a separate v3
+// client probe. Nothing else writes the probe key in its fresh directory.
 func TestUpstreamGuaranteedUpdateSuite(t *testing.T) {
-	bin := xetcdBinary(t)
+	bin := storeBinary(t)
 	t.Run("RunTestGuaranteedUpdate", func(t *testing.T) {
-		ctx, ws, kcli := startXEtcdStore(t, bin)
+		ctx, ws, kcli := startStore(t, bin)
 		storagetesting.RunTestGuaranteedUpdate(ctx, t, ws, checkStoredKey(kcli.Client, "/registry"))
 	})
 	t.Run("RunTestGuaranteedUpdateWithTTL", func(t *testing.T) {
-		ctx, ws, _ := startXEtcdStore(t, bin)
+		ctx, ws, _ := startStore(t, bin)
 		storagetesting.RunTestGuaranteedUpdateWithTTL(ctx, t, ws)
 	})
 	t.Run("RunTestGuaranteedUpdateChecksStoredData", func(t *testing.T) {
-		ctx, ws, _ := startXEtcdStore(t, bin)
+		ctx, ws, _ := startStore(t, bin)
 		storagetesting.RunTestGuaranteedUpdateChecksStoredData(ctx, t, ws)
 	})
 	t.Run("RunTestGuaranteedUpdateWithConflict", func(t *testing.T) {
-		ctx, ws, _ := startXEtcdStore(t, bin)
+		ctx, ws, _ := startStore(t, bin)
 		storagetesting.RunTestGuaranteedUpdateWithConflict(ctx, t, ws)
 	})
 	t.Run("RunTestGuaranteedUpdateWithSuggestionAndConflict", func(t *testing.T) {
-		ctx, ws, _ := startXEtcdStore(t, bin)
+		ctx, ws, _ := startStore(t, bin)
 		storagetesting.RunTestGuaranteedUpdateWithSuggestionAndConflict(ctx, t, ws)
+	})
+	t.Run("ClientRevisionConflict", func(t *testing.T) {
+		_, _, kcli := startStore(t, bin)
+		cli := kcli.Client
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		const key = "/registry/leases/kube-node-lease/probe"
+		a, err := cli.Put(ctx, key, "first")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := cli.Put(ctx, key, "second")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := cli.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key), "=", a.Header.Revision)).
+			Then(clientv3.OpPut(key, "stale")).Else(clientv3.OpGet(key)).Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Succeeded || len(r.Responses) != 1 || r.Header.Revision != b.Header.Revision {
+			t.Fatalf("stale comparison did not take read-only failure branch: %v", r)
+		}
+		current := r.Responses[0].GetResponseRange()
+		if current == nil || len(current.Kvs) != 1 || string(current.Kvs[0].Value) != "second" ||
+			current.Kvs[0].ModRevision != b.Header.Revision {
+			t.Fatalf("incorrect conflict value or revision: %v", current)
+		}
+		old, err := cli.Get(ctx, key, clientv3.WithRev(a.Header.Revision))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(old.Kvs) != 1 || string(old.Kvs[0].Value) != "first" || old.Kvs[0].ModRevision != a.Header.Revision {
+			t.Fatalf("incorrect historical value or revision: %v", old)
+		}
 	})
 }

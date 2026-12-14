@@ -79,10 +79,11 @@ func mixedResults(writes []arrivalStats, lists []listStats, count int, window, e
 	l := summarize("W5b_MixedChurn_List_2w", ll, listErrors, elapsed)
 	l.Unit = "completed_list"
 	w.WindowSec, l.WindowSec = window.Seconds(), window.Seconds()
+	w.SamplesMs, l.SamplesMs = wl, ll
 	return w, l
 }
 
-func runMixed(leader string, conns []*clientv3.Client, revs []int64, listKeys, rate int, window time.Duration) (WorkloadResult, WorkloadResult) {
+func runMixed(leader string, conns []*clientv3.Client, revs []int64, listKeys, rate int, window time.Duration, fixedValue string) (WorkloadResult, WorkloadResult) {
 	count := rate * int(window/time.Second)
 	readers := make([]*clientv3.Client, listWorkers)
 	for i := range readers {
@@ -91,7 +92,10 @@ func runMixed(leader string, conns []*clientv3.Client, revs []int64, listKeys, r
 	defer closeAll(readers)
 	vals := make([]string, writeWorkers)
 	for w := range vals {
-		vals[w] = realisticPodJSON(uint64(70000+w), 256)
+		vals[w] = fixedValue
+		if fixedValue == "" {
+			vals[w] = realisticPodJSON(uint64(70000+w), 256)
+		}
 	}
 	writes := make([]arrivalStats, writeWorkers)
 	lists := make([]listStats, listWorkers)
@@ -131,5 +135,10 @@ func runMixed(leader string, conns []*clientv3.Client, revs []int64, listKeys, r
 	}
 	wg.Wait()
 	// Both denominators include drain time for calls issued inside the window.
-	return mixedResults(writes, lists, count, window, time.Since(start))
+	w, l := mixedResults(writes, lists, count, window, time.Since(start))
+	if fixedValue == "" {
+		// The original suite reports only the mixed workload summaries.
+		w.SamplesMs, l.SamplesMs = nil, nil
+	}
+	return w, l
 }

@@ -161,7 +161,31 @@ func run() int {
 	rate := flag.Int("w5-write-rate", 1000, "fixed offered CAS arrivals per second")
 	smoke := flag.Bool("smoke", false, "tiny fixtures and short windows for local checks only (default 3 idle LISTs)")
 	pilot := flag.Bool("list-pilot", false, "run only the fixed isolated LIST protocol on a fresh cluster")
+	pressure := flag.Int("pressure-rate", 0, "run only lease pressure at 1000, 3250, 6500 or 9000 arrivals/s")
 	flag.Parse()
+	var pressureRequested, pressureConflict bool
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "pressure-rate":
+			pressureRequested = true
+		case "endpoints", "label":
+		default:
+			pressureConflict = true
+		}
+	})
+	if pressureRequested {
+		eps := strings.Split(*endpointsFlag, ",")
+		if pressureConflict || flag.NArg() != 0 || !pressureConfigOK(*pressure, eps) {
+			flag.Usage()
+			return 2
+		}
+		leader, follower := waitReady(eps)
+		if err := runPressure(*label, leader, follower, eps, *pressure); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
 	if *pilot {
 		conflict := false
 		flag.Visit(func(f *flag.Flag) {
@@ -430,7 +454,9 @@ func run() int {
 		}
 	}
 	results = append(results, idleListResult(lats, *samples, time.Since(t0)))
-	writes, lists := runMixed(leaderEP, leaderConns, leaseRevs, listKeys, *rate, mixedDur)
+	writes, lists := runMixed(leaderEP, leaderConns, leaseRevs, listKeys, *rate, mixedDur, "")
+	// Only the dedicated pressure study retains full mixed-window samples.
+	writes.SamplesMs, lists.SamplesMs = nil, nil
 	results = append(results, writes, lists)
 	results = append(results, runWatchBench("W6a_WatchFanout_seq", "/registry/fanout-seq/", leaderEP, leaderConns, seqWatchers, 10, seqPuts, 1))
 	results = append(results, runWatchBench("W6b_WatchFanout_concurrent", "/registry/fanout-conc/", leaderEP, leaderConns, concWatchers, 10, concPuts, 16))

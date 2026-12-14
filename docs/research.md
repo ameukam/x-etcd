@@ -23,7 +23,7 @@ These are executable probes for the [journal's proposed invariants](journal.md),
 | I5 | server | `TestRaftWALIncomingSnapshotResetsLogSuffix`, `TestRaftCrashRecoveryMidSnapshotRestore` | Check suffix replacement and restore interruption separately from local compaction. |
 | I6 | server | `TestRaftWALTwoSegmentTermOverwriteCompact`, `TestRaftWALPreallocReopenRotationAndTornHeaderOverZeros` | Segment ordering and reopen, not all filesystem failure modes. |
 | I7 | server | `TestRaftWALZeroHoleBeforeLaterRecordFailsLoudly` | A zeroed record followed by nonzero bytes must not be accepted as clean EOF. |
-| I8 | mvcc | `TestMVCCReadNeverSeesUncommittedBatch`, `TestMVCCBatchErrorRollbackNoLeak`, `TestMVCCApplyBatchDecoupledSafety`, `TestMVCCDifferentialRandomOpsWithBatchFailures` | Check visibility and rollback; do not infer wait-free reads or a latency bound. |
+| I8 | mvcc | `TestMVCCReadNeverSeesUncommittedBatch`, `TestMVCCBatchErrorRollbackNoLeak`, `TestMVCCApplyBatchDecoupledSafety`, `TestMVCCDifferentialRandomOpsWithBatchFailures`, `TestApplyBatchInsertThenCompare` | Check visibility, rollback and agreement between published and reopened state; do not infer wait-free reads or a latency bound. |
 | C1 | server | `TestLinearizabilityCheckerRejectsStaleRead`, `TestLinearizabilityCheckerCASOutcomes`, `TestLinearizabilityCheckerAmbiguousWrites`, `TestRaftMultiKeyTxnLinearizabilityUnderAsymmetricPartition` | Checker sensitivity and one partition schedule, not all histories. |
 | C2 | internal/api/etcdserverpb | `TestRangeResponseMarshalChunkedByteIdentical` | Matching bytes for selected messages do not establish full wire conformance. |
 | C3 | server | `TestRaftReplayDoesNotCompleteNewRequest`, `TestRaftCommandReplayCompatibility`, `TestRaftSnappyEntryDecodeAndCorruptHalt`, `TestRaft3NodeFullRestartPersistence` | Old replay must not resolve a new caller. Exercise old command formats separately from restart. |
@@ -32,9 +32,11 @@ These are executable probes for the [journal's proposed invariants](journal.md),
 | C6 | server | `TestRaftCrashWindows` | Nine follower cuts, one Put. [Replay](model/Replay.md) compares data, marker, revision, response and witness. No physical power-loss claim. |
 | C7 | server | `TestRaftSnapshotCuts` | Nine file prefixes covering local compaction, incoming snapshot and a later append. Not a refinement of the fixed-prefix recovery model. |
 | C8 | server | `TestRaftSplitSchedule` | Two controlled split rounds and one winning round against Raft v3.7.0. No wall-clock or production transport inference. |
+| C9 | server | `TestRaftRestartHistory` | [Three seeded process cuts](pressure.md) during a competing CAS, published winner, recovered prefix and two inconsistent recovery controls. Not a multi-member power failure. |
 | M4 | cmd/x-etcd-ab | `TestListNearestRankAndRawOrder`, `TestListPilotRejectsChangedSnapshot` | Reject changed data or metadata as well as invalid samples. Not an uncertainty estimate. |
 | M5 | cmd/x-etcd-ab | `TestFixedArrivalsAccountForOverload`, `TestFixedArrivalsNonDivisibleRate` | Scheduled CAS load, not a guarantee of matching completed load. |
 | M6 | cmd/x-etcd-ab | `TestWatchAllConnectionsAndUniqueDeliveries`, `TestWatchRejectsDuplicatesGapsAndBadEvents`, `TestWatchTimeoutAndEarlyClose` | Require delivery on each subscription. Check duplicates, gaps, cancellation and early stream closure. |
+| M7 | cmd/x-etcd-ab | `TestPressureSeedRejectsWrongRevision`, `TestPressureOverloadDrain` | [Renewal surrogate](pressure.md): reject stale seed revisions, retain misses and include drain in the rate. Not an end-to-end Kubernetes load test. |
 
 Use [the setup and commands](../CONTRIBUTING.md) to check a trusted revision. A second team should start from a clean checkout, record the full commit ID and environment, retain its own outputs and explain discrepancies. Report the reviewer, date, independence, conflicts, failed attempts, affected claim and disposition privately. Reproduction requires independent work, not a local rerun or an automated review.
 

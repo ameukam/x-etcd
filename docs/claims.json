@@ -2,19 +2,21 @@
   "format": 1,
   "questions": {
     "Q1": {
-      "evidence": ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "C3", "C6", "C7"],
+      "evidence": ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "C3", "C6", "C7", "C9"],
       "models": ["Recovery", "Held", "Replay"],
       "contrast": ["EarlyCommit", "EarlyTrim", "Reuse", "SplitMarker", "MissingWitness", "LostPut"],
-      "limit": "One follower Put and selected file prefixes; the incoming snapshot experiment has no TLA+ refinement mapping."
+      "limit": "One follower Put, selected file prefixes and three single-voter process cuts. No full refinement mapping or machine power-loss claim."
     },
     "Q2": {
-      "evidence": ["I8", "C1", "C2", "C3", "C4"],
+      "evidence": ["I8", "C1", "C2", "C3", "C4", "C9"],
+      "restartSeeds": [17, 41, 97],
+      "protocol": "docs/pressure.md",
       "models": ["Recovery"],
       "contrast": ["BlindCAS", "StaleValue", "Reuse"],
       "limit": "Fixed command order and sampled histories, not a proof of linearizability."
     },
     "Q3": {
-      "evidence": ["M4", "M5", "M6"],
+      "evidence": ["M4", "M5", "M6", "M7"],
       "models": [],
       "contrast": [],
       "protocol": "docs/list-paired.md",
