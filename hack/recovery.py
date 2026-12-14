@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Replay x-etcd's recovery and election projections with the pinned local TLC."""
+"""Replay x-etcd's bounded models with the pinned local TLC."""
 
 from hashlib import sha256
 import json
@@ -26,10 +26,12 @@ MODEL = Path(__file__).resolve().parents[1] / 'docs/model'
 JAR_SHA256 = '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88'
 RECOVERY = 'Durable Atomic Ordered Correlated Visible'
 ELECTION = 'OneVote ElectionSafe'
+MEMBERSHIP = 'Serialized Quorate Overlap Consistent Visible'
 # Module, behavior specification, injected fault, invariants, temporal property.
 # Replay checks finite prefixes, not progress under arbitrary continuations.
 REFERENCES = {'Recovery': 'README.md', 'Held': 'README.md', 'ElectionSafety': 'Election.md',
-              'ElectionProgress': 'Election.md', 'Replay': 'Replay.md'}
+              'ElectionProgress': 'Election.md', 'Replay': 'Replay.md',
+              'MembershipSafety': 'Membership.md', 'MembershipProgress': 'Membership.md'}
 PROFILES = {
     'Recovery': ('Recovery', 'Spec', 'None', RECOVERY, 'Converges'),
     'Held': ('Recovery', 'NoWitness', 'None', RECOVERY, 'CompletesOrHolds'),
@@ -49,7 +51,32 @@ PROFILES = {
     'Replay': ('Replay', 'Spec', 'None', 'ElectionMatch RecoveryMatch', ''),
     'NoGrant': ('Replay', 'Spec', 'NoGrant', 'ElectionMatch', ''),
     'LostPut': ('Replay', 'Spec', 'LostPut', 'RecoveryMatch', ''),
+    'MembershipSafety': ('Membership', 'Safety', 'None', MEMBERSHIP, ''),
+    'MembershipProgress': ('Membership', 'Progress', 'None', MEMBERSHIP, 'Completes'),
+    'MembershipSkip': ('Membership', 'Safety', 'Skip', 'Overlap', ''),
+    'MembershipMinority': ('Membership', 'Safety', 'Minority', 'Quorate', ''),
+    'MembershipForget': ('Membership', 'Safety', 'Forget', 'Serialized', ''),
+    'MembershipEarly': ('Membership', 'Safety', 'Early', 'Visible', ''),
+    'MembershipIsolated': ('Membership', 'NoHeal', 'None', '', 'Completes'),
+    'MembershipAbandon': ('Membership', 'NoProbe', 'None', '', 'Completes'),
 }
+# Ordered subsequences, not exact schedules. In particular, both temporal
+# controls fail Completes, but must exhibit different causes of the stall.
+MEMBERSHIP_WITNESSES = {
+    'MembershipSkip': ('Commit', 'Apply'),
+    'MembershipMinority': ('Replicate', 'Commit'),
+    'MembershipForget': ('Submit', 'Crash', 'Restart', 'Submit'),
+    'MembershipEarly': ('Apply', 'Reply'),
+    'MembershipIsolated': ('Partition', 'Stuttering'),
+    'MembershipAbandon': ('Store', 'Lose', 'Stuttering'),
+}
+
+
+def check_membership_witness(name, text):
+    steps = iter(re.findall(r'^State \d+: <?(\w+)', text, re.M))
+    for action in MEMBERSHIP_WITNESSES[name]:
+        if action not in steps:
+            raise ValueError(f'{name}: missing or out-of-order {action} in counterexample')
 
 
 def check_profiles():
@@ -146,6 +173,8 @@ def replay(output):
                     13, 'Error: Temporal properties were violated.')
                 if code != expected[0] or expected[1] not in text or 'State 1:' not in text:
                     raise ValueError(f'{name}: missing expected {outcome} counterexample; inspect {path}')
+                if module == 'Membership':
+                    check_membership_witness(name, text)
                 counterexamples[name] = dict(property=outcome, exit=code, log=path.name,
                                              states=len(re.findall(r'^State \d+: <', text, re.M)),
                                              sha256=sha256(text.encode()).hexdigest())

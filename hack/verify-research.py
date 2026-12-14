@@ -344,6 +344,21 @@ def check_registry(claims):
     check_crossover(registry['questions']['Q3'])
     check_pressure(registry['questions']['Q3']['pressure'], restart)
     check_arena(registry['questions']['Q3']['arena'])
+    storage = restart['storage']
+    require(storage['protocol'] == 'docs/compatibility.md' and storage['capture'] == 'benchmarking/data/storage-v1',
+            'changed adapter protocol')
+    contract = frozen_capture('storage-v1', storage['manifest_sha256'])
+    inventory = storage_inventory(contract)
+    report = rows(ROOT / storage['protocol'])
+    require(len(report) == 23 and {row[0].strip('`') for row in report[2:]} == set(inventory)
+            and all(row[2:] == ['pass', '**fail**' if row[0] == '`ClientLease`' else 'pass', 'pass']
+                    for row in report[2:]), 'adapter matrix differs')
+    for page in ('model/Membership.md', 'storage-bounds.md', 'mechanisms.md', 'arena-transport.md', 'zonal.md'):
+        rows(ROOT / 'docs' / page)
+    replay = subprocess.check_output([sys.executable, '-B', str(ROOT/'benchmarking/mechanisms.py'),
+                                      str(ROOT/'benchmarking/data/arena-v1')])
+    article = (ROOT/'docs/mechanisms.md').read_bytes()
+    require(b'<!-- replay:start -->\n' + replay + b'<!-- replay:end -->' in article, 'mechanism evidence differs')
     for name in ('headroom', 'pulse'):
         check_renewal(name, registry['questions']['Q3'][name])
     for name, question in registry['questions'].items():
@@ -362,7 +377,7 @@ def check_registry(claims):
     require(linked == claims.keys() and profiles == recovery.PROFILES.keys(), 'incomplete claim or profile links')
     require(datasets == {'lease-election-v1', 'list-pilot-v1', 'list-paired-v1',
                          'list-repeat-v1-s1', 'list-repeat-v1-s2', 'lease-pressure-v1', 'headroom-v1', 'pulse-v1',
-                         'arena-v1'},
+                         'arena-v1', 'storage-v1'},
             'incorrect frozen datasets')
     registry['claims'] = claims
     return registry
@@ -391,7 +406,7 @@ def required_tests():
             require(re.fullmatch(r'`Test\w+`', name), f'{row[0]}: invalid probe {name}')
             evidence[row[0]]['tests'].append(name.strip('`'))
             tests.add((row[1], name.strip('`')))
-    require(evidence.keys() == INVARIANTS | {f'C{i}' for i in range(1, 10)} | {f'M{i}' for i in range(4, 10)},
+    require(evidence.keys() == INVARIANTS | {f'C{i}' for i in range(1, 14)} | {f'M{i}' for i in range(4, 11)},
             'incomplete research evidence matrix')
     print(f'Checked I1–I8, 36 historical rows and {len(tests)} required test names.', flush=True)
     return tests, check_registry(evidence)
@@ -436,6 +451,9 @@ def collect_traces(output, tests):
     required.update(('server', f'TestRaftCrashWindows/{name}') for name in cuts)
     required.update(('server', f'TestRaftRestartHistory/seed-{seed}') for seed in (17, 41, 97))
     required.update(('mvcc', f'TestApplyBatchInsertThenCompare/match={value}') for value in ('true', 'false'))
+    required.update(('server', f'TestRevokedLeaseAttachment/members={n}') for n in (1, 3))
+    required.update(('server', f'TestArenaMechanismPebbleRotation/bytes-{size}-seeds-{seeds}')
+                    for size in (256, 20480, 102400) for seeds in ((16,) if size == 256 else (16, 17)))
     require(not required - passed, f'missing or skipped tests: {sorted(required - passed)}')
     recovery.observations(output.parent, events, cuts)
 
@@ -461,16 +479,39 @@ def adapter_results(path):
     return passed
 
 
+def storage_inventory(capture, output=None):
+    suite = 'TestUpstreamStorageSuite'
+    header, *entries = (capture/'inventory.tsv').read_text().splitlines()
+    require(header == 'name\tupstream\tbefore\tcorrected', 'invalid adapter inventory')
+    cases = []
+    for line in entries:
+        name, control, before, corrected = line.split('\t')
+        changed = name in (suite, suite+'/ClientLease')
+        require((name == suite or name.startswith(suite+'/')) and control == corrected == 'pass'
+                and before == ('fail' if changed else 'pass'), f'unexpected result: {name}')
+        cases.append(name)
+    direct = [name.split('/')[1] for name in cases if name.count('/') == 1]
+    require(len(cases) == len(set(cases)) == 120 and len(direct) == 21 and suite in cases and 'ClientLease' in direct,
+            'incomplete storage adapter inventory')
+    if output:
+        with output.open() as stream:
+            observed = [e['Test'] for e in map(json.loads, stream) if e['Action'] == 'pass'
+                        and e.get('Test', '').split('/')[0] == suite]
+        require(sorted(observed) == sorted(cases), 'nested storage contract changed')
+    return direct
+
+
 def run_adapter(directory):
     command = ['go', 'test', '-mod=readonly', '-json', '-count=1',
-               '-run', '^TestUpstreamGuaranteedUpdateSuite$', '.']
+               '-run', '^TestUpstream(GuaranteedUpdate|Storage)Suite$', '.']
     output = directory / 'kubernetes.jsonl'
     # Always build this snapshot. An inherited binary may contain different code.
     env = os.environ.copy()
     env.pop('XETCD_BIN', None)
     with output.open('x') as stream:
         subprocess.run(command, cwd=ROOT / 'tools/k8s-conformance', env=env, stdout=stream, check=True)
-    return dict(command=command, module='tools/k8s-conformance', log=output.name, passed=adapter_results(output))
+    passed = adapter_results(output) + storage_inventory(ROOT/'benchmarking/data/storage-v1', output)
+    return dict(command=command, module='tools/k8s-conformance', log=output.name, passed=passed)
 
 
 if __name__ == '__main__':

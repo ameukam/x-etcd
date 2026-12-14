@@ -2,13 +2,19 @@
   "format": 1,
   "questions": {
     "Q1": {
-      "evidence": ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "C3", "C6", "C7", "C9"],
+      "evidence": ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "C3", "C6", "C7", "C9", "C10"],
       "models": ["Recovery", "Held", "Replay"],
       "contrast": ["EarlyCommit", "EarlyTrim", "Reuse", "SplitMarker", "MissingWitness", "LostPut"],
       "limit": "One follower Put, selected file prefixes and three single-voter process cuts. No full refinement mapping or machine power-loss claim."
     },
     "Q2": {
-      "evidence": ["I8", "C1", "C2", "C3", "C4", "C9"],
+      "evidence": ["I8", "C1", "C2", "C3", "C4", "C9", "C11", "C12"],
+      "data": ["storage-v1"],
+      "storage": {
+        "protocol": "docs/compatibility.md",
+        "capture": "benchmarking/data/storage-v1",
+        "manifest_sha256": "5657bd6769f1bc95b29cefd1c317490257e09814fe54db4eb35b7c9bb83447f9"
+      },
       "restartSeeds": [17, 41, 97],
       "protocol": "docs/pressure.md",
       "models": ["Recovery"],
@@ -16,7 +22,7 @@
       "limit": "Fixed command order and sampled histories, not a proof of linearizability."
     },
     "Q3": {
-      "evidence": ["M4", "M5", "M6", "M7", "M8", "M9"],
+      "evidence": ["M4", "M5", "M6", "M7", "M8", "M9", "M10"],
       "models": [],
       "contrast": [],
       "protocol": "docs/list-paired.md",
@@ -71,11 +77,13 @@
       "limit": "Single-host studies with short windows. Keep development and S3NS runs separate. No established independence, general performance claim or CPU recommendation."
     },
     "Q4": {
-      "evidence": ["C5", "C8"],
-      "models": ["ElectionSafety", "ElectionProgress", "Replay"],
-      "contrast": ["ElectionLostVote", "ElectionSplit", "ElectionDeadline", "ElectionStatus", "NoGrant"],
+      "evidence": ["C5", "C8", "C13"],
+      "models": ["ElectionSafety", "ElectionProgress", "Replay", "MembershipSafety", "MembershipProgress"],
+      "contrast": ["ElectionLostVote", "ElectionSplit", "ElectionDeadline", "ElectionStatus", "NoGrant",
+                   "MembershipSkip", "MembershipMinority", "MembershipForget", "MembershipEarly",
+                   "MembershipIsolated", "MembershipAbandon"],
       "data": ["lease-election-v1"],
-      "limit": "Controlled message delivery and separately measured loopback observations do not explain a historical timeout."
+      "limit": "Controlled message delivery and loopback observations do not explain a historical timeout. The serialized membership model does not prove the RPC controller implements that policy."
     }
   }
 }

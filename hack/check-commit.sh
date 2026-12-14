@@ -66,6 +66,10 @@ printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
         shellcheck benchmarking/run_ab_etcd.sh
         if [ -f benchmarking/arena/run.py ]; then
             shellcheck benchmarking/arena/build.sh
+            python3 -B -m unittest discover -s benchmarking -p test_mechanisms.py -v >"$run/mechanism-tests.txt" 2>&1 || {
+                cat "$run/mechanism-tests.txt" >&2
+                exit 1
+            }
             python3 -B -m unittest discover -s benchmarking/arena -p 'test_*.py' -v >"$run/arena-tests.txt" 2>&1 || {
                 cat "$run/arena-tests.txt" >&2
                 exit 1

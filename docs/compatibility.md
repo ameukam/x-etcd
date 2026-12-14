@@ -34,6 +34,8 @@ The first 18 names are functions in Kubernetes `pkg/storage/testing`. The last t
 
 Each invocation included 98 nested subtests: two create, eight get, two conditional delete and 86 list. The successful runs had identical test-name inventories and no skips. The upstream watch-from-zero test accepts either expiration or an internal error for one boundary case. Both servers produced the `PrevKv=nil` diagnostic for that case; this does **not** establish consistent HTTP 410 behavior. The separate client cancellation check starts strictly below the compaction floor and requires the precise compacted error and revision. The explicit progress check is not a test of periodic notifications or automatic reconnection after a transport failure.
 
+[The normalized outcome matrix](../benchmarking/data/storage-v1/inventory.tsv) retains all 120 test names and their outcomes, including the suite parent. Its columns exclude timestamps, local paths and logs. Every research gate checks the full passing inventory on the staged candidate without replacing the historical comparison.
+
 ## Counterexample and scope of correction
 
 With no other application writers, grant a lease, attach a key, write an unleased neighbor, inspect the attached keys, renew once and revoke. A new Put with the revoked ID must return `ErrLeaseNotFound`. Before correction x-etcd returned success. The [server regression](../server/lease_attach_test.go) also found that a nested Put in a selected transaction branch could use the revoked ID. In both the single-member and three-voter runs, the two invalid requests succeeded, four keys were visible instead of one, and the still-live lease pointed to `/extra` instead of `/seed`.

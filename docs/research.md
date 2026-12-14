@@ -8,7 +8,7 @@
 1. Can an acknowledged mutation disappear after loss of unsynced writes or log compaction? Compare acknowledged values and revisions with replayed state. One missing acknowledged mutation refutes recovery for that execution.
 2. Can a reader see a failed batch or stale acknowledged state? Exercise delayed batches, rollback, failover and asymmetric partitions. A stale-read control must demonstrate that the checker can reject a bad history. Passing sampled histories is not a proof of linearizability.
 3. What is the cost of separating Raft persistence, apply and MVCC reads? Measure service rate, tail latency, memory, disk, errors and elections together. An increase in throughput accompanied by more failed requests or fewer delivered events is not an improvement at equal service quality.
-4. What evidence distinguishes a delayed election from a conflicting leader or an observer lagging behind? Separate durable voting, eventual agreement, observations within five seconds and actual lease operations. Do not equate any two of these outcomes.
+4. What distinguishes a delayed election from a conflicting leader or a lagging observer? Which voter set can admit a change while messages are delayed? Separate durable voting, eventual agreement, observations within five seconds, actual lease operations and membership admission.
 
 [The S3NS crossover](arena.md) extends Q3 on a separate Linux guest. It compares both implementations at fixed arrival schedules and excludes incomplete delivery from latency and cost comparisons. Do not pool it with the development-host measurements.
 
@@ -35,6 +35,11 @@ These are executable probes for the [journal's proposed invariants](journal.md),
 | C7 | server | `TestRaftSnapshotCuts` | Nine file prefixes covering local compaction, incoming snapshot and a later append. Not a refinement of the fixed-prefix recovery model. |
 | C8 | server | `TestRaftSplitSchedule` | Two controlled split rounds and one winning round against Raft v3.7.0. No wall-clock or production transport inference. |
 | C9 | server | `TestRaftRestartHistory` | [Three seeded process cuts](pressure.md) during a competing CAS, published winner, recovered prefix and two inconsistent recovery controls. Not a multi-member power failure. |
+| C10 | server | `TestRaftStorageBounds`, `TestRaftFailedCheckpointRecovery` | [Four checkpoints, failed batch and independent reopens](storage-bounds.md). Retained payload is not peak heap or disk use. |
+| C11 | mvcc | `TestMVCCFailedCompactVisibility`, `TestMVCCCompactBatchErrorNoTreeMutation`, `TestMVCCCompactConcurrentHistoricalReadNoMissingKey`, `TestMVCCCompactBackendEquivalence`, `TestMVCCWatchCommitOrderAndCompactNoDeadlock` | A rejected compaction must not advertise a new history floor. Blocking during delete is allowed. |
+| C12 | server | `TestRevokedLeaseAttachment` | [Official client and Kubernetes storage controls](compatibility.md) plus standalone and replicated rollback. No mixed-version claim. |
+| C13 | server | `TestMembershipAdmissionFence` | [Membership STPA and model](model/Membership.md): count old voters, reject overlapping changes and require the enlarged majority. Not dispatcher refinement. |
+| M10 | server | `TestArenaMechanismPebbleRotation` | [Post hoc analysis](mechanisms.md) and extra-seed displacement. An observed rotation ordinal is not a measured cost. |
 | M4 | cmd/x-etcd-ab | `TestListNearestRankAndRawOrder`, `TestListPilotRejectsChangedSnapshot` | Reject changed data or metadata as well as invalid samples. Not an uncertainty estimate. |
 | M5 | cmd/x-etcd-ab | `TestFixedArrivalsAccountForOverload`, `TestFixedArrivalsNonDivisibleRate` | Scheduled CAS load, not a guarantee of matching completed load. |
 | M6 | cmd/x-etcd-ab | `TestWatchAllConnectionsAndUniqueDeliveries`, `TestWatchRejectsDuplicatesGapsAndBadEvents`, `TestWatchTimeoutAndEarlyClose` | Require delivery on each subscription. Check duplicates, gaps, cancellation and early stream closure. |
@@ -167,6 +172,8 @@ python3 -B benchmarking/analyze_ab.py "$capture" | cmp - "$capture/summary.txt"
 The gate checks the frozen manifest, replays the samples and checks the reported medians. It cannot reconstruct the original server executions or certify the measurements independently.
 
 ## Publication decision
+
+The subsequent mechanism analysis, S3NS experiments, membership projection, storage repairs and compatibility checks also used an OpenAI coding assistant for implementation, evaluation and writing. Human verification and independent reproduction remain outstanding.
 
 The software is [Apache-2.0](../LICENSE); use [CITATION.cff](../CITATION.cff) for software credit. Confirm human contributions, author consent, conflicts, funding, third-party rights, dataset permissions and the manuscript license separately. Remove identifiers, private infrastructure details and local paths from materials for anonymous review as permitted by the venue. Keep the unredacted evidence private. Obtain approval before uploading anything. A public project name, commit history and ORCID can identify the authors.
 
