@@ -1,0 +1,11 @@
+ROUNDS=4 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0
+GOMAXPROCS=4 GOMEMLIMIT=default
+etcd_sha256=2b7b9b8377f6983657311216dce89dfa1d58e530c647060c3b28ec986a44d08e
+First backend: etcd xetcd xetcd etcd; server GOMAXPROCS by round: 1 1 4 4
+list-repeat-v1-s2: 64 keys, 64 unmeasured warmup requests, 1000 measured requests.
+Darwin 25.6.0 arm64
+go version go1.27.5 darwin/arm64
+Python 3.15.3
+hw.ncpu: 10
+hw.memsize: 25769803776
+private_manifest_sha256=d439bab10d5316d55b055ed84391bd8d7dba99f6cb6372f75e540f76062a871a

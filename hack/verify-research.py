@@ -187,6 +187,23 @@ def check_list_study(question):
     print('Replayed 12 paired LIST rounds, six block contrasts and 72 member observations.', flush=True)
 
 
+def check_crossover(question):
+    challenge = question['crossover']
+    page = ROOT / question['challenge']
+    rows(page)
+    names = {'list-repeat-v1-s1', 'list-repeat-v1-s2'}
+    require(challenge['manifests'].keys() == names and names <= set(question['data']),
+            'crossover requires both session manifests')
+    for profile, checksum in challenge['manifests'].items():
+        frozen_capture(profile, checksum)
+    args = ['-B', 'benchmarking/repeat.py', 'benchmarking/data']
+    require(challenge['replay'] == 'python3 ' + ' '.join(args), 'incorrect crossover replay command')
+    report = subprocess.check_output([sys.executable, *args], cwd=ROOT, text=True)
+    require(report.startswith(f"Protocol source: `{challenge['source']}`.") and report in page.read_text(),
+            'crossover revision, contrasts or direction differ from replay')
+    print('Reconstructed both LIST sessions, server treatments and eight crossover contrasts.', flush=True)
+
+
 def check_lease_elections():
     capture = frozen_capture('lease-election-v1', '86791735e82ce0d8cb7d87902aafe5e42f506df38b0489bd64e59b138b57a6e7')
     article = (ROOT / 'docs/research.md').read_text()
@@ -238,7 +255,7 @@ def check_registry(claims):
     require(registry['questions']['Q3']['protocol'] == 'docs/list-paired.md', 'missing LIST protocol')
     check_list_study(registry['questions']['Q3'])
     require(registry['questions']['Q3']['challenge'] == 'docs/robustness.md', 'missing crossover protocol')
-    rows(ROOT / registry['questions']['Q3']['challenge'])
+    check_crossover(registry['questions']['Q3'])
     for name, question in registry['questions'].items():
         require(question['limit'] and question['evidence'], f'{name}: missing evidence or limit')
         require(name == 'Q3' or (question['models'] and question['contrast']), f'{name}: missing comparison')
@@ -253,7 +270,8 @@ def check_registry(claims):
         require(all(recovery.PROFILES[c][0] in modules for c in controls), f'{name}: control lacks reference')
         profiles.update(references | controls)
     require(linked == claims.keys() and profiles == recovery.PROFILES.keys(), 'incomplete claim or profile links')
-    require(datasets == {'lease-election-v1', 'list-pilot-v1', 'list-paired-v1'}, 'incorrect frozen datasets')
+    require(datasets == {'lease-election-v1', 'list-pilot-v1', 'list-paired-v1',
+                         'list-repeat-v1-s1', 'list-repeat-v1-s2'}, 'incorrect frozen datasets')
     registry['claims'] = claims
     return registry
 

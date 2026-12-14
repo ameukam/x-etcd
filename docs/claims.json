@@ -19,7 +19,15 @@
       "contrast": [],
       "protocol": "docs/list-paired.md",
       "challenge": "docs/robustness.md",
-      "data": ["list-pilot-v1", "list-paired-v1"],
+      "data": ["list-pilot-v1", "list-paired-v1", "list-repeat-v1-s1", "list-repeat-v1-s2"],
+      "crossover": {
+        "source": "e0f325f6bbbdd92a8b29ebc1300fadb903b95cea",
+        "replay": "python3 -B benchmarking/repeat.py benchmarking/data",
+        "manifests": {
+          "list-repeat-v1-s1": "5781674c2006a36dfc7f17741e72e330eec17ead2e0f2030b731ef940286ebf7",
+          "list-repeat-v1-s2": "2b512cc956a67df07f859e0e493f72ec33ddf4802021dc4550cbbca80dd86edf"
+        }
+      },
       "study": {
         "source": "e738f946216f7918ec385372a8c3a2f1eac7ad62",
         "capture": "benchmarking/data/list-paired-v1",
@@ -27,7 +35,7 @@
         "primary": "p99_ms",
         "decision": "xetcd_lower"
       },
-      "limit": "Two separate one-host comparisons, short serial windows and no established independence between blocks. No general performance claim."
+      "limit": "One host, short serial windows and no established independence between sessions. No general performance claim or CPU recommendation."
     },
     "Q4": {
       "evidence": ["C5", "C8"],
