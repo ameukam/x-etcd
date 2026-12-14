@@ -20,7 +20,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
-from statistics import median
+from statistics import correlation, median
 import subprocess
 import sys
 
@@ -129,6 +129,64 @@ def check_list_pilot():
     print('Replayed all four isolated LIST pairs and checked the reported medians.', flush=True)
 
 
+def check_list_study(question):
+    study = question['study']
+    require(study['capture'] == 'benchmarking/data/list-paired-v1', 'incorrect paired capture')
+    capture = frozen_capture('list-paired-v1', study['manifest_sha256'])
+    page = ROOT / question['protocol']
+    article = page.read_text()
+    report = rows(page)
+    env = (capture / 'environment.txt').read_text().splitlines()
+    require(f"source={study['source']}" in env and study['source'] in article and
+            'candidate_and_client_vcs_modified=false' in env and
+            'etcd_sha256=2b7b9b8377f6983657311216dce89dfa1d58e530c647060c3b28ec986a44d08e' in env,
+            'unexpected paired build provenance')
+    require((capture / 'status.txt').read_text().splitlines()[-1].startswith('exit=0 '),
+            'unsuccessful paired study')
+    replay = subprocess.check_output([sys.executable, '-B', str(ROOT / 'benchmarking/analyze_ab.py'), str(capture)])
+    require(replay == (capture / 'summary.txt').read_bytes(), 'paired summary differs from replay')
+    lines = replay.decode().splitlines()
+    require(study['primary'] == 'p99_ms' and lines[-1] == f"PRIMARY p99_ms {study['decision']}" and
+            f"Primary decision: `{study['decision']}`" in article, 'incorrect p99 decision')
+
+    def span(values, digits=6):
+        return f'{min(values):.{digits}f}–{max(values):.{digits}f}'
+
+    def check_row(expected):
+        require([row for row in report if row[0] == expected[0]] == [expected],
+                f'paired study: expected {expected}')
+
+    for metric in ('p99_ms', 'ops_sec'):
+        prefix = f'BLOCKS {metric} '
+        result, = [json.loads(line[len(prefix):]) for line in lines if line.startswith(prefix)]
+        check_row([metric, f"{result['median']:.6f}", span(result['interval']), span(result['leave_one_out']),
+                   f"{result['etcd_first']:.6f}", f"{result['xetcd_first']:.6f}"])
+
+    telemetry = (capture / 'telemetry.txt').read_text().splitlines()
+    order = [line.split()[1] for line in (capture / 'order.txt').read_text().splitlines()]
+    expected = [f'{label}-n{i}' for label in order for i in (1, 2, 3)]
+    require([line.split()[0] for line in telemetry] == expected, 'missing or misordered member telemetry')
+    members = {line.split()[0]: dict(part.split('=') for part in line.split()[1:]) for line in telemetry}
+    for backend in ('etcd', 'xetcd'):
+        durations, tails, rates, lag, rss, disk = [], [], [], [], [], []
+        for i in range(1, 13):
+            label = f'{backend}-r{i}'
+            workload, = json.loads((capture / f'{label}.json').read_text())['workloads']
+            samples = workload['samples_ms']
+            durations.append(workload['sec'])
+            tails.append(workload['p99_ms'])
+            rates.append(workload['ops_sec'])
+            lag.append(correlation(samples[:-1], samples[1:]))
+            cluster = [members[f'{label}-n{j}'] for j in (1, 2, 3)]
+            require(all(m['changes'] == '1' for m in cluster) and
+                    sorted(m['leader'] for m in cluster) == ['0', '0', '1'], f'{label}: leadership report differs')
+            rss.append(sum(int(m['rss_kib']) for m in cluster))
+            disk.append(sum(int(m['disk_kib']) for m in cluster))
+        check_row([backend, f'{median(tails):.3f}', f'{median(rates):.3f}',
+                   span(durations, 3), span(lag, 3), f'{median(rss):g}', f'{median(disk):g}'])
+    print('Replayed 12 paired LIST rounds, six block contrasts and 72 member observations.', flush=True)
+
+
 def check_lease_elections():
     capture = frozen_capture('lease-election-v1', '86791735e82ce0d8cb7d87902aafe5e42f506df38b0489bd64e59b138b57a6e7')
     article = (ROOT / 'docs/research.md').read_text()
@@ -178,7 +236,7 @@ def check_registry(claims):
             'question registry differs from research protocol')
     linked, profiles, datasets = set(), set(), set()
     require(registry['questions']['Q3']['protocol'] == 'docs/list-paired.md', 'missing LIST protocol')
-    rows(ROOT / registry['questions']['Q3']['protocol'])
+    check_list_study(registry['questions']['Q3'])
     for name, question in registry['questions'].items():
         require(question['limit'] and question['evidence'], f'{name}: missing evidence or limit')
         require(name == 'Q3' or (question['models'] and question['contrast']), f'{name}: missing comparison')
@@ -193,7 +251,7 @@ def check_registry(claims):
         require(all(recovery.PROFILES[c][0] in modules for c in controls), f'{name}: control lacks reference')
         profiles.update(references | controls)
     require(linked == claims.keys() and profiles == recovery.PROFILES.keys(), 'incomplete claim or profile links')
-    require(datasets == {'lease-election-v1', 'list-pilot-v1'}, 'incorrect frozen datasets')
+    require(datasets == {'lease-election-v1', 'list-pilot-v1', 'list-paired-v1'}, 'incorrect frozen datasets')
     registry['claims'] = claims
     return registry
 

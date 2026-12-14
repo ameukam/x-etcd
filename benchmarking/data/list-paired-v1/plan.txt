@@ -1,0 +1,25 @@
+list-paired-v1
+etcd 1
+xetcd 1
+xetcd 2
+etcd 2
+xetcd 3
+etcd 3
+etcd 4
+xetcd 4
+etcd 5
+xetcd 5
+xetcd 6
+etcd 6
+xetcd 7
+etcd 7
+etcd 8
+xetcd 8
+etcd 9
+xetcd 9
+xetcd 10
+etcd 10
+xetcd 11
+etcd 11
+etcd 12
+xetcd 12

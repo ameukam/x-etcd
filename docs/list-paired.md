@@ -44,3 +44,37 @@ python3 -B benchmarking/analyze_ab.py "$RESULTS_DIR" | cmp - "$RESULTS_DIR/summa
 ```
 
 Keep the original private directory on persistent storage. Share only inspected client JSON, plan, observed order, status, telemetry, summary, checksums and selected environment fields. The [analyzer](../benchmarking/analyze_ab.py) must reproduce the published summary before interpretation. This is not a test of sustained load, Kubernetes latency, linearizability, a causal optimization, independent replication or cross-host performance.
+
+## Local observations
+
+One attempt completed all 12 pairs at revision `e738f946216f7918ec385372a8c3a2f1eac7ad62`. Both Go binaries identified that clean tree. The comparator matched the pilot digest. The [environment](../benchmarking/data/list-paired-v1/environment.txt) records the hardware and binary hashes. All 24,000 measured LISTs passed the response checks, with zero client errors or overload. No pairs were dropped. The frozen [summary](../benchmarking/data/list-paired-v1/summary.txt) retains each ratio and the full-precision analysis. The values below are x-etcd divided by upstream, rounded after estimation.
+
+| Metric | Block median | Block range | Leave-one-block-out median range | Upstream first | x-etcd first |
+|---|---:|---|---|---:|---:|
+| p99_ms | 0.779131 | 0.672688–0.822284 | 0.761403–0.796860 | 0.756293 | 0.768509 |
+| ops_sec | 1.156820 | 1.132669–1.183001 | 1.149082–1.164558 | 1.162047 | 1.156134 |
+
+**Primary decision: `xetcd_lower`.** All twelve p99 ratios were below one. This agrees with the pilot direction but is not an independent replication. The last four block ratios declined successively, from about 0.80 in block three to 0.67 in block six. Deterministic alternation cannot separate that trend from other host or time effects. We cannot establish independent, identically distributed blocks. Interpret the intervals here as observed ranges, not as population coverage guarantees.
+
+| Backend | Median p99 (ms) | Median LIST/s | Window (s) | Adjacent correlation | Median RSS (KiB) | Median allocated (KiB) |
+|---|---:|---:|---|---|---:|---:|
+| etcd | 0.585 | 2682.975 | 0.360–0.397 | 0.002–0.670 | 113760 | 424488 |
+| xetcd | 0.444 | 3118.834 | 0.319–0.330 | 0.386–0.637 | 145384 | 49380 |
+
+These are separate diagnostics, not the numerators and denominators of the block estimator. Each row summarizes 12 clusters. Windows and lag-one correlations are ranges. Each GET series has only ten values above rank 990. Some show substantial adjacent correlation; the requests are not independent replicates. Median final RSS was **higher** for x-etcd even though directory allocation was smaller. RSS sums can double-count shared pages. Directory allocation includes implementation-specific preallocation. All 72 member scrapes reported one leader change each and one member per cluster reported itself leader. The sequential scrapes cannot rule out transient disruption.
+
+**Diagnostics retained.** The comparator logged 36 warnings about the inherited `ETCD_BIN` variable and 144 error-level closed-listener messages (36 HTTP, 36 mux, 72 TCP). The messages are consistent with terminating disposable servers; no corresponding failed LIST occurred. The candidate linker warned about two missing default RocksDB library directories; the build used an explicit local search path and the experiment selected Pebble. The private logs and build paths are not in the replay subset. This was not an error-free server log.
+
+## Recheck without launching servers
+
+Use the [frozen extract](../benchmarking/data/list-paired-v1/) from the evidence revision, not the earlier protocol-only commit. It contains the original JSON including loopback endpoints, acquisition order, status, per-member telemetry and a redacted environment summary. Checksums bind the selected records, not the authenticity of measurements. In the repository root:
+
+```bash
+set -eo pipefail
+data=benchmarking/data/list-paired-v1
+(cd "$data" && shasum -a 256 -c sha256)
+python3 -B benchmarking/analyze_ab.py "$data" | cmp - "$data/summary.txt"
+python3 -B hack/verify-research.py
+```
+
+The last command checks the two tables and decision against the captured data. For each cluster it correlates the first 999 latencies with the last 999 and sums RSS and disk fields across all three members before taking backend medians. An independent team should vary host, storage, time of day and offered concurrency in separately identified studies before drawing a wider conclusion.

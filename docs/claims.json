@@ -18,8 +18,15 @@
       "models": [],
       "contrast": [],
       "protocol": "docs/list-paired.md",
-      "data": ["list-pilot-v1"],
-      "limit": "A frozen one-host comparison and workload validity checks, not a general performance claim."
+      "data": ["list-pilot-v1", "list-paired-v1"],
+      "study": {
+        "source": "e738f946216f7918ec385372a8c3a2f1eac7ad62",
+        "capture": "benchmarking/data/list-paired-v1",
+        "manifest_sha256": "574323d16bc1b61911bfea1bc64a645e9e06a3dcc536dc88f4cac71727cfe0d6",
+        "primary": "p99_ms",
+        "decision": "xetcd_lower"
+      },
+      "limit": "Two separate one-host comparisons, short serial windows and no established independence between blocks. No general performance claim."
     },
     "Q4": {
       "evidence": ["C5", "C8"],

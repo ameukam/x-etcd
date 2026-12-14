@@ -1,0 +1,19 @@
+ROUNDS=12 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0
+GOMAXPROCS=4 GOMEMLIMIT=default
+Six blocks of two pairs; starting backend order reverses in even blocks.
+list-paired-v1: 64 keys, 64 unmeasured warmup requests, 1000 measured requests.
+Darwin 25.6.0 arm64
+go version go1.27.5 darwin/arm64
+Python 3.15.3
+hw.ncpu: 10
+hw.memsize: 25769803776
+filesystem=APFS local
+source=e738f946216f7918ec385372a8c3a2f1eac7ad62
+candidate_and_client_vcs_modified=false
+comparator=go.etcd.io/etcd/server/v3@v3.7.3
+comparator_grpc=v1.84.0
+comparator_genproto_api_rpc=v0.0.0-20260921155816-b14227669459
+etcd_sha256=2b7b9b8377f6983657311216dce89dfa1d58e530c647060c3b28ec986a44d08e
+x-etcd_sha256=bec75f8db0d37107aa4d3d02d8a8ffd261a5bcb017e815e42b6e4ef5ab828e2b
+x-etcd-ab_sha256=fbfa2acca94e3af7efaf14a6e51624925dd168aa78c59d62220a3e8675468911
+private_manifest_sha256=0888193052d36e50865162acdebc5e3c6cf2d2b87104562d36a8f91600d3a027
