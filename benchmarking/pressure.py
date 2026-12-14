@@ -25,11 +25,11 @@ RATES = (1000, 3250, 6500, 9000)
 DATASET = 'eaadce98138be6cd8384f17b43a4aee5e4825276f95f558ab21df0a74ec7fef7'
 
 
-def check_samples(w):
+def check_samples(w, window):
     n = w['ops']
     require(all(type(w[k]) is int and w[k] >= 0 for k in ('ops', 'errors', 'attempts', 'overload'))
             and w['attempts'] == n + w['errors'], 'unaccounted attempt')
-    require(w['window_sec'] == 10 and math.isfinite(w['sec']) and w['sec'] >= 10
+    require(w['window_sec'] == window and math.isfinite(w['sec']) and w['sec'] >= window
             and math.isclose(w['ops_sec'], n / w['sec'], rel_tol=1e-12), 'incorrect drain or rate')
     samples = w.get('samples_ms', [])
     require(len(samples) == n and all(math.isfinite(x) and x > 0 and (not i or samples[i-1] <= x)
@@ -39,11 +39,11 @@ def check_samples(w):
         require(rank == w[f'p{p}_ms'], f'inconsistent p{p}')
 
 
-def keeps_up(w, reads, rate):
-    check_samples(w)
-    check_samples(reads)
+def keeps_up(w, reads, rate, window=10):
+    check_samples(w, window)
+    check_samples(reads, window)
     require(w['sec'] == reads['sec'] and reads['overload'] == 0, 'incorrect shared window')
-    require(w['attempts'] + w['overload'] == w['offered'] == 10 * rate, 'lost arrival slots')
+    require(w['attempts'] + w['overload'] == w['offered'] == window * rate, 'lost arrival slots')
     return (w['ops'] == w['offered'] and reads['ops'] > 0 and not reads['errors']
             and w['ops_sec'] >= 0.99 * rate)
 

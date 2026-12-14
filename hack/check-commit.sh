@@ -64,8 +64,16 @@ printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
     fi
     if [ -f hack/recovery.py ]; then
         shellcheck benchmarking/run_ab_etcd.sh
+        if [ -f benchmarking/probes/main.go ]; then
+            overlay=$(go run ./benchmarking/probes "$snapshot/overlay")
+            HEADROOM_DELAY=0 go test -mod=readonly -count=1 -overlay="$overlay" \
+                -run '^Test(P0HTTPProbesAndMetrics|Raft3NodeClusterMembershipReplication|ApplyBatchInsertThenCompare)$' \
+                ./server ./mvcc >"$run/probes.txt" || { cat "$run/probes.txt" >&2; exit 1; }
+            (cd "$snapshot/overlay" && shasum -a 256 ./*.go) >"$run/overlay.sha256"
+            shasum -a 256 benchmarking/probes/*.go >>"$run/inputs.txt"
+        fi
         java -version >"$run/java.txt" 2>&1
-        shasum -a 256 "$TLA_JAR" docs/model/*.cfg docs/model/*.tla >"$run/inputs.txt"
+        shasum -a 256 "$TLA_JAR" docs/model/*.cfg docs/model/*.tla >>"$run/inputs.txt"
         if [ -f docs/claims.json ]; then
             shasum -a 256 go.mod go.sum hack/*.py docs/claims.json docs/*.md \
                 docs/model/*.md server/*.go benchmarking/*.py benchmarking/run_ab_etcd.sh \

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -162,25 +163,47 @@ func run() int {
 	smoke := flag.Bool("smoke", false, "tiny fixtures and short windows for local checks only (default 3 idle LISTs)")
 	pilot := flag.Bool("list-pilot", false, "run only the fixed isolated LIST protocol on a fresh cluster")
 	pressure := flag.Int("pressure-rate", 0, "run only lease pressure at 1000, 3250, 6500 or 9000 arrivals/s")
+	flag.String("headroom", "", "fixed headroom stage: scheduler, memory, normal, probe, delay or long")
+	flag.String("writers", "", "headroom writers: 32 or 256")
 	flag.Parse()
-	var pressureRequested, pressureConflict bool
-	flag.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "pressure-rate":
-			pressureRequested = true
-		case "endpoints", "label":
-		default:
-			pressureConflict = true
+	explicit := make(map[string]string)
+	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = f.Value.String() })
+	_, headroomRequested := explicit["headroom"]
+	_, writersRequested := explicit["writers"]
+	if headroomRequested || writersRequested {
+		plan, eps, ok := headroomPlan(explicit, runtime.GOMAXPROCS(0))
+		if !ok || flag.NArg() != 0 {
+			flag.Usage()
+			return 2
 		}
-	})
-	if pressureRequested {
+		var err error
+		if plan.stage == "scheduler" {
+			err = json.NewEncoder(os.Stdout).Encode(runScheduler(*label, plan))
+		} else {
+			leader, follower := waitReady(eps)
+			err = runPressure(*label, leader, follower, eps, plan)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
+	if _, requested := explicit["pressure-rate"]; requested {
+		pressureConflict := false
+		for name := range explicit {
+			if name != "endpoints" && name != "label" && name != "pressure-rate" {
+				pressureConflict = true
+			}
+		}
 		eps := strings.Split(*endpointsFlag, ",")
 		if pressureConflict || flag.NArg() != 0 || !pressureConfigOK(*pressure, eps) {
 			flag.Usage()
 			return 2
 		}
 		leader, follower := waitReady(eps)
-		if err := runPressure(*label, leader, follower, eps, *pressure); err != nil {
+		plan := mixedPlan{rate: *pressure, writers: writeWorkers, window: pressureWindow}
+		if err := runPressure(*label, leader, follower, eps, plan); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -454,9 +477,12 @@ func run() int {
 		}
 	}
 	results = append(results, idleListResult(lats, *samples, time.Since(t0)))
-	writes, lists := runMixed(leaderEP, leaderConns, leaseRevs, listKeys, *rate, mixedDur, "")
-	// Only the dedicated pressure study retains full mixed-window samples.
-	writes.SamplesMs, lists.SamplesMs = nil, nil
+	plan := mixedPlan{rate: *rate, writers: writeWorkers, window: mixedDur}
+	writes, lists, err := runMixed(leaderEP, leaderConns, leaseRevs, listKeys, plan, "", nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	results = append(results, writes, lists)
 	results = append(results, runWatchBench("W6a_WatchFanout_seq", "/registry/fanout-seq/", leaderEP, leaderConns, seqWatchers, 10, seqPuts, 1))
 	results = append(results, runWatchBench("W6b_WatchFanout_concurrent", "/registry/fanout-conc/", leaderEP, leaderConns, concWatchers, 10, concPuts, 16))

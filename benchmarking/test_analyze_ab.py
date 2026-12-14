@@ -22,10 +22,34 @@ from tempfile import TemporaryDirectory
 
 from analyze_ab import analyze, check_list, check_workload, paired_ratios, read_plan
 from pressure import keeps_up
+from headroom import BASE, CHANGES, EXTRA, LEADER, SAVE, deltas
 
 
 STUDY_ENV = ('ROUNDS=12 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0\n'
              'GOMAXPROCS=4 GOMEMLIMIT=default\n')
+
+
+class Headroom(unittest.TestCase):
+    def test_require_injected_delay_on_every_voter(self):
+        before = dict.fromkeys(BASE | EXTRA, 0)
+        after = before | {'headroom_sync_calls': 20, 'headroom_delay_ns': 80_000_000}
+        self.assertEqual(deltas(before, after, False, 'delay')['headroom_sync_calls'], 20)
+        with self.assertRaisesRegex(ValueError, 'intervention'):
+            deltas(before, after, False, 'probe')
+        with self.assertRaisesRegex(ValueError, 'intervention'):
+            deltas(before, after | {'headroom_delay_ns': 4_000_000}, False, 'delay')
+
+    def test_same_leader_does_not_exclude_a_term_change_or_reset(self):
+        before = dict.fromkeys(BASE, 0) | {CHANGES: 1, LEADER: 1, SAVE+'count': 10}
+        for change in ({CHANGES: 3}, {SAVE+'count': 9}):
+            with self.assertRaisesRegex(ValueError, 'reset or leadership'):
+                deltas(before, before | change, True, 'normal')
+
+    def test_reject_confounded_treatments(self):
+        runner = Path(__file__).with_name('run_ab_etcd.sh')
+        for key in ('SMOKE', 'PRESSURE', 'LIST_STUDY', 'LIST_REPEAT', 'W5_WRITE_RATE', 'ROUNDS', 'GOMAXPROCS'):
+            result = subprocess.run(['bash', str(runner)], env={'HEADROOM': '1', key: '1'}, capture_output=True)
+            self.assertEqual(result.returncode, 2, key)
 
 
 class RenewalPressure(unittest.TestCase):
@@ -35,6 +59,14 @@ class RenewalPressure(unittest.TestCase):
                            p50_ms=50, p95_ms=95, p99_ms=99)
         self.writes = dict(observation, offered=100)
         self.reads = observation
+
+    def test_long_cell_cannot_reuse_ten_second_denominators(self):
+        with self.assertRaisesRegex(ValueError, 'drain'):
+            keeps_up(self.writes, self.reads, 10, 30)
+        for stream in (self.writes, self.reads):
+            stream.update(sec=30, window_sec=30, ops_sec=100/30)
+        with self.assertRaisesRegex(ValueError, 'arrival'):
+            keeps_up(self.writes, self.reads, 10, 30)
 
     def test_one_miss_fails_even_at_99_percent(self):
         self.writes.update(ops=99, attempts=99, overload=1, ops_sec=9.9, samples_ms=list(range(1, 100)))

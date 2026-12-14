@@ -73,7 +73,7 @@ func mixedResults(writes []arrivalStats, lists []listStats, count int, window, e
 		ll = append(ll, s.lats...)
 		listErrors += s.errors
 	}
-	w := summarize("W5a_FixedRate_CAS_32w", wl, writeErrors, elapsed)
+	w := summarize(fmt.Sprintf("W5a_FixedRate_CAS_%dw", len(writes)), wl, writeErrors, elapsed)
 	w.Unit, w.Latency = "completed_cas", "scheduled_arrival_to_response"
 	w.Offered, w.Overload, w.MaxLagMs = int64(count), overload, float64(maxLag)/1e6
 	l := summarize("W5b_MixedChurn_List_2w", ll, listErrors, elapsed)
@@ -83,29 +83,36 @@ func mixedResults(writes []arrivalStats, lists []listStats, count int, window, e
 	return w, l
 }
 
-func runMixed(leader string, conns []*clientv3.Client, revs []int64, listKeys, rate int, window time.Duration, fixedValue string) (WorkloadResult, WorkloadResult) {
-	count := rate * int(window/time.Second)
+func runMixed(leader string, conns []*clientv3.Client, revs []int64, listKeys int, plan mixedPlan, fixedValue string, metrics *telemetry) (WorkloadResult, WorkloadResult, error) {
+	count, window := plan.slots(), plan.window
 	readers := make([]*clientv3.Client, listWorkers)
 	for i := range readers {
 		readers[i] = makeClient(leader)
 	}
 	defer closeAll(readers)
-	vals := make([]string, writeWorkers)
+	vals := make([]string, plan.writers)
 	for w := range vals {
 		vals[w] = fixedValue
 		if fixedValue == "" {
 			vals[w] = realisticPodJSON(uint64(70000+w), 256)
 		}
 	}
-	writes := make([]arrivalStats, writeWorkers)
+	writes := make([]arrivalStats, plan.writers)
 	lists := make([]listStats, listWorkers)
 	var wg sync.WaitGroup
+	var err error
+	if metrics != nil {
+		metrics.before, err = metrics.snapshot(leader, nil)
+		if err != nil {
+			return WorkloadResult{}, WorkloadResult{}, fmt.Errorf("before mixed window: %w", err)
+		}
+	}
 	start := time.Now()
 	for w := range writes {
 		wg.Go(func() {
 			cli := conns[w%len(conns)]
-			writes[w] = runArrivals(start, window, count, w, writeWorkers, func(id int) bool {
-				idx := id % len(revs) // 1024 keys, a multiple of writeWorkers
+			writes[w] = runArrivals(start, window, count, w, plan.writers, func(id int) bool {
+				idx := id % len(revs) // 1024 keys, a multiple of either writer count
 				k := fmt.Sprintf("/registry/leases/kube-node-lease/node-%04d", idx)
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
@@ -135,10 +142,17 @@ func runMixed(leader string, conns []*clientv3.Client, revs []int64, listKeys, r
 	}
 	wg.Wait()
 	// Both denominators include drain time for calls issued inside the window.
-	w, l := mixedResults(writes, lists, count, window, time.Since(start))
+	elapsed := time.Since(start)
+	if metrics != nil {
+		metrics.after, err = metrics.snapshot(leader, metrics.before)
+		if err != nil {
+			return WorkloadResult{}, WorkloadResult{}, fmt.Errorf("after mixed window: %w", err)
+		}
+	}
+	w, l := mixedResults(writes, lists, count, window, elapsed)
 	if fixedValue == "" {
 		// The original suite reports only the mixed workload summaries.
 		w.SamplesMs, l.SamplesMs = nil, nil
 	}
-	return w, l
+	return w, l, nil
 }

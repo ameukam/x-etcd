@@ -74,7 +74,7 @@ func pressureSnapshot(cli *clientv3.Client) (*clientv3.GetResponse, error) {
 	return cli.Get(ctx, "", clientv3.WithFromKey())
 }
 
-func runPressure(label, leader, follower string, endpoints []string, rate int) error {
+func runPressure(label, leader, follower string, endpoints []string, plan mixedPlan) error {
 	conns := make([]*clientv3.Client, 8)
 	defer closeAll(conns)
 	for i := range conns {
@@ -130,19 +130,37 @@ func runPressure(label, leader, follower string, endpoints []string, rate int) e
 	if err := checkPressureSeed(seeded, rows, revs); err != nil {
 		return err
 	}
-	w, l := runMixed(leader, conns, revs[:pressureLeases], pressurePods, rate, pressureWindow, value)
+	profile := "lease-pressure-v1"
+	var metrics *telemetry
+	if plan.stage != "" {
+		profile = "headroom-v1"
+		if plan.stage != "memory" {
+			metrics = &telemetry{endpoints: endpoints, diagnostic: plan.stage != "normal"}
+		}
+	}
+	w, l, err := runMixed(leader, conns, revs[:pressureLeases], pressurePods, plan, value, metrics)
+	if err != nil {
+		return err
+	}
 	// Missed arrivals are evidence, not a reason to truncate the schedule.
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{
+	out := map[string]any{
 		"label": label, "leader": leader, "follower": follower, "endpoints": endpoints,
 		"valid": w.valid() && l.valid(), "workloads": []WorkloadResult{w, l},
 		"config": map[string]any{
-			"profile": "lease-pressure-v1", "percentile": "nearest_rank", "sample_order": "ascending",
+			"profile": profile, "percentile": "nearest_rank", "sample_order": "ascending",
 			"gomaxprocs": runtime.GOMAXPROCS(0), "initial_keys": initial.Count, "seeded_keys": seeded.Count,
 			"seed_batch": pressureBatch, "dataset_sha256": fmt.Sprintf("%x", digest.Sum(nil)),
 			"lease_keys": pressureLeases, "lease_value_bytes": len(value),
 			"list_keys": pressurePods, "pod_value_bytes": len(rows[pressureLeases].value),
-			"w5_write_rate": rate, "w5_window_sec": pressureWindow.Seconds(),
-			"w5_write_workers": writeWorkers, "w5_list_workers": listWorkers, "write_connections": len(conns),
+			"w5_write_rate": plan.rate, "w5_window_sec": plan.window.Seconds(),
+			"w5_write_workers": plan.writers, "w5_list_workers": listWorkers, "write_connections": len(conns),
 		},
-	})
+	}
+	if plan.stage != "" {
+		out["stage"] = plan.stage
+	}
+	if metrics != nil {
+		out["before"], out["after"] = metrics.before, metrics.after
+	}
+	return json.NewEncoder(os.Stdout).Encode(out)
 }
