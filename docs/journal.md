@@ -1,6 +1,6 @@
 # x-etcd Research & Engineering Journal
 
-**Document Status**: Technical Report & Open Peer-Review Journal  
+**Document Status**: Historical engineering report, open for review; not a peer-reviewed paper.  
 **Date**: 2026-12-08  
 **Repository**: `github.com/ameukam/x-etcd`  
 **Target Audience**: Distributed-systems researchers, university labs, Kubernetes SIG-API-Machinery / SIG-Etcd reviewers, and scientific/engineering councils  
@@ -9,9 +9,9 @@
 
 ## Abstract
 
-`x-etcd` is an etcd v3 wire-compatible distributed key-value store designed to investigate scaling Kubernetes control-plane storage toward 65,000-node clusters without bbolt's ~8 GiB practical ceiling or exclusive stop-the-world defragmentation lock. It pairs an in-tree zero-reflection protobuf API/client and revisioned MVCC B-tree with `go.etcd.io/raft/v3` and pluggable storage backends (`pebble`, `badger`, `rocksdb`, `gcs`, `spanner`, `memory`).
+`x-etcd` investigates the etcd v3 protocol and Kubernetes storage at large scale. A 65,000-node cluster is a target, not a measured result. The 8 GiB quota in the loopback comparison is an experimental setting, not a documented bbolt storage limit. The store pairs an in-tree protobuf API/client and revisioned MVCC B-tree with `go.etcd.io/raft/v3` and pluggable storage backends (`pebble`, `badger`, `rocksdb`, `gcs`, `spanner`, `memory`).
 
-This journal records the complete design, failure analyses, adversarial durability reviews, empirical A/B experiments against upstream `etcd v3.7.4`, verification artifacts, and unresolved limitations. All claims distinguish strictly between measured observations, modeled tests, and unverified hypotheses.
+This journal records historical experiments against upstream `etcd v3.7.4` and proposed safety properties. The [research protocol](research.md) defines the evidence available for a fresh checkout. The invariants below are design obligations, not mechanically verified guarantees. The recorded experiments and initial-release test results are not measurements of the current revision.
 
 ---
 
@@ -28,7 +28,7 @@ Our engineering objective is to evaluate whether a decoupled Raft/WAL/MVCC archi
 
 ---
 
-## 2. System Architecture & Formal Safety Invariants
+## 2. System Architecture & Proposed Safety Invariants
 
 ```mermaid
 flowchart TD
@@ -57,7 +57,7 @@ flowchart TD
 | **I5** | **Incoming `MsgSnap` vs local `Compact` log semantics** | Incoming `MsgSnap` emits `walRecSnapshot` (replay clears entire `entByIdx`, matching `raft.MemoryStorage.ApplySnapshot`). Local compaction emits `walRecCompact` (replay deletes only `<= snapIdx`, preserving suffix `> snapIdx`). | Prevents resurrecting stale uncommitted entries `> snapIdx` after snapshot install while preserving committed suffixes across local compaction. |
 | **I6** | **Contiguous-prefix WAL segment GC & synced rotation** | `openNewSegmentLocked` syncs the outgoing segment before closing and propagates parent directory `Sync()` errors. `Compact` removes only a contiguous leading prefix of sealed segments with `maxIndex <= appliedIdx`. | Prevents torn tails in sealed segments and prevents deleting a newer term-overwrite segment while an older overwritten segment remains on disk. |
 | **I7** | **Zero-hole corruption detection** | Preallocated 16 MiB segments stop replay at `recLen == 0 && crc == 0` only after `verifyAllZeroTail` confirms every remaining byte in the segment is `0x00`; any non-zero byte after a zero header fails loudly. | Prevents silent loss of valid records following a zeroed middle block or out-of-order disk write. |
-| **I8** | **Atomic MVCC rollback & lock-free reads during I/O** | `mvcc.Store` separates `writeMu` (writer serialization) from `mu` (in-memory tree/rev lock). Uncommitted in-memory edits are rolled back before releasing `mu` for `backend.Batch` I/O, then re-applied on success; `Range`/`RangeStream` readers never observe uncommitted state and never block on disk I/O. | Eliminates reader stalls during storage flushes while preserving strict MVCC atomicity on backend errors. |
+| **I8** | **Atomic MVCC rollback during ordinary KV apply** | `mvcc.Store` separates `writeMu` (writer serialization) from `mu` (in-memory tree/revision lock). It rolls back speculative edits before releasing `mu` for the batch write, then publishes them on success. | A failed batch must not publish a revision or a value. This does not imply lock-free reads: historical lookups can perform backend I/O and snapshot restore can block readers. |
 
 ---
 
@@ -129,6 +129,12 @@ Independent technical reviews surfaced five WAL/durability defects, each fixed a
 ---
 
 ## 4. Experimental Methodology & Empirical Results
+
+**Interpretation of the historical tables.** Throughput ratios divide x-etcd by etcd; latency ratios divide etcd by x-etcd. `meanR` averages paired throughput ratios. The sample lists are rounded, and the runner takes medians of per-round quantiles, not quantiles over pooled requests. Treat the values as descriptive. The [workload driver](../cmd/x-etcd-ab/main.go) imposes three limits:
+
+- W4 issues ten serial LISTs. With ten successes, its `p99` selects the ninth ordered observation, excluding the slowest. It does not estimate a production tail.
+- W5 fixes worker counts, not the offered CAS rate. Read W5a and W5b together; they do not isolate LIST latency at equal write load.
+- W6 throughput counts deliveries across ten connections. Latency is sampled only for watcher indices divisible by ten, all on connection zero, starting before the Put. This is not a fanout-wide or commit-to-delivery p99.
 
 ### 4.1 Testbed & Configuration
 - **Host**: Apple M3 (8 cores, 8 GiB RAM), macOS `15.8.3` (`24H241`), APFS NVMe, loopback TCP.
@@ -209,14 +215,14 @@ Independent technical reviews surfaced five WAL/durability defects, each fixed a
 
 ## 5. Verification Matrix (Initial Public Release)
 
-Checks below passed on this tree (note: `internal/api`, `storage`, `mvcc`, and `server` passed in the full `-race` run prior to extracting `stripURLScheme` in `cmd/x-etcd/main.go`; `./cmd/...` and `golangci-lint run ./cmd/...` were re-run after that edit, while `server` `-race` was not re-run):
+The original report recorded the following results. `internal/api`, `storage`, `mvcc`, and `server` ran before extraction of `stripURLScheme` in `cmd/x-etcd/main.go`; only `./cmd/...` and `golangci-lint run ./cmd/...` were repeated after that edit.
 
 | Domain | Verification Artifact | Scope & Result |
 |---|---|---|
 | **Race-free concurrency** | `go test -race -count=1 ./internal/api/... ./storage/... ./mvcc/... ./cmd/... ./server/...` | PASS (`internal/api/etcdserverpb 1.30s`, `storage 4.46s`, `mvcc 4.52s`, `server 50.80s`; `./cmd/...` re-verified at `1.66s` incl. `TestStripURLScheme`). |
 | **WAL framing & crash safety** | `TestRaftWALTornTailAndCompaction`, `TestRaftWALTwoSegmentTermOverwriteCompact`, `TestRaftWALIncomingSnapshotResetsLogSuffix`, `TestRaftWALAtomicReadyCutRevertsToPriorReady`, `TestRaftWALSyncOffsetAndStalePebbleRecovery`, `TestRaftWALPreallocReopenRotationAndTornHeaderOverZeros`, `TestRaftWALZeroHoleBeforeLaterRecordFailsLoudly` | 7/7 PASS under `-race`. Covers torn tails, mid-`Ready` cut rollback, two-segment term overwrite GC, incoming `MsgSnap` suffix reset vs `Compact` suffix retention, zero-tail reopen + 16 MiB rotation, torn header over zero fill, zeroed middle-record failure, synced-offset truncation, and stale legacy Pebble `r/e/*` coexistence. |
 | **Raft stability, compaction & failover** | `TestRaftApplyLoopDecoupledFromHeartbeats`, `TestRaftLeaderStabilityUnderChurnAndCompaction`, `TestRaftByteBudgetCompactionBoundsMemoryStorage`, `TestRaftByteBudgetCompactionWithConfChangeInRetainedWindow`, `TestRaftByteBudgetCompactionStalledFollowerRecoversViaMsgSnap`, `TestRaft3NodeLeaderFailoverChaosWithRangeStream`, `TestRaftSnapshotTransferToLaggingFollower`, `TestRaftSnapshotTransferOver1MiB`, `TestRaftCrashRecoveryMidSnapshotRestore`, `TestRaftSnappyEntryDecodeAndCorruptHalt` | All PASS under `-race`. Covers 0 spurious leader changes under 2×-election-timeout stall (`2` pre-fix), byte-budget `MemoryStorage` bounding with `0` unexpected `MsgSnap` transfers on healthy clusters, `ConfChange` inside `(compactedIndex, appliedIndex]` persisting `r/snap` `Metadata.Index >= ccIdx` (mutation-verified: fails on pre-fix `CreateSnapshot(compactIdx, cs)` with `Metadata.Index=9 < ConfChange index=15`), and stalled follower lagging `> 2*RaftCompactCatchUpEntries` bounded on leader (`memBytes=229.6 KiB`) and recovering cleanly via lazy `MsgSnap`. |
-| **Crash, joint VFS power loss & linearizability** | `TestCrashDurabilitySIGKILL` (`pebble`, `badger`, `rocksdb`), `TestRaftPowerLossDropsUnsyncedMVCCAndReplaysCleanly`, `TestRaftRealPebbleStrictVFSPowerLossRecovery`, `TestRaftLinearizabilityCASAndReadsUnderLeaderFailover`, `TestRaftMultiKeyTxnLinearizabilityUnderAsymmetricPartition`, `TestLinearizabilityCheckerRejectsStaleRead` | All PASS under `-race`. `TestRaftRealPebbleStrictVFSPowerLossRecovery` runs **both** real `PebbleBackend` and `raftWAL` (`openRaftWALWithFS`) on the same `pebble/vfs.NewStrictMem()` (`SetIgnoreSyncs(true)` + `ResetToSyncedState()`), confirms unsynced Pebble `BatchNoSync` MVCC keys are wiped (`0/50`), and proves 50/50 acknowledged writes replay cleanly from the `strictFS`-backed `raftWAL` (models directory-entry durability and synced-prefix replay, not OS sparse-`Truncate` prealloc or partial-sector tears). `TestRaftLinearizabilityCASAndReadsUnderLeaderFailover` verifies strict real-time revision monotonicity and register value-to-revision consistency across 780 concurrent CAS + linearizable `Range` events during live leader failover. `TestRaftMultiKeyTxnLinearizabilityUnderAsymmetricPartition` runs atomic 2-key CAS balance transfers (`a+b=200`) across 3 nodes while blackholing the active leader's peer TCP proxy for 1.2s and healing (297 events, 70 atomic transfers, 0 torn reads, 0 stale reads, exact 3-node convergence). |
+| **Crash recovery, failover & partition observations** | `TestCrashDurabilitySIGKILL` (`pebble`, `badger`, `rocksdb`), `TestRaftPowerLossDropsUnsyncedMVCCAndReplaysCleanly`, `TestRaftRealPebbleStrictVFSPowerLossRecovery`, `TestRaftLinearizabilityCASAndReadsUnderLeaderFailover`, `TestRaftMultiKeyTxnLinearizabilityUnderAsymmetricPartition`, `TestLinearizabilityCheckerRejectsStaleRead` | Historical report: all passed under `-race`. The StrictVFS test found 50/50 keys after restart, but its earlier `k/` scan does not count `m/` MVCC records and peers can supply missing data. The original inference of complete local WAL recovery is unsupported. The failover run recorded 780 events. The partition run reported 297 events, 70 transfers, balance conservation, nondecreasing real-time revisions and final convergence. These checks do not exclude every stale read or invalid CAS. See the [review limits](research.md). |
 | **Upstream K8s v1.37.0 CAS conformance** | `tools/k8s-conformance/` (`k8s.io/apiserver@v0.37.0/pkg/storage/testing`): `RunTestGuaranteedUpdate` (8 subtests, with `checkStoredKey`), `RunTestGuaranteedUpdateWithTTL`, `RunTestGuaranteedUpdateChecksStoredData`, `RunTestGuaranteedUpdateWithConflict`, `RunTestGuaranteedUpdateWithSuggestionAndConflict` | **5/5 suites (13/13 subtests) PASS** (`19.48s`) against single-node `x-etcd --backend=pebble` via `go.etcd.io/etcd/client/v3@v3.7.3` + `etcd3.New` (`prefix="/registry"`, `resourcePrefix="/pods"`). Note: `checkStoredKey` verifies stored key presence/non-emptiness (not full upstream `checkStorageInvariants` codec decode + empty `ResourceVersion`/`SelfLink` assertions). Isolated nested Go module keeps `k8s.io/apiserver` out of root `go.mod`. |
 | **Wire equivalence** | `TestRangeResponseMarshalChunkedByteIdentical` | PASS under `-race`. Byte-for-byte identical output between `MarshalChunked` and `MarshalToVT` across 2,000 normal KVs + a `> 1 MiB` single KV. |
 | **Static analysis & security** | `golangci-lint run ./...` (33 linters incl. `gosec`, `errcheck`, `govet`, `staticcheck`, `exhaustive`) | **`0 issues`**. |

@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+type: software
+title: "x-etcd: a Raft-based key-value store for Kubernetes storage research"
+message: >-
+  Cite the software version and exact revision you evaluated. Cite the upstream
+  etcd version separately. This software citation does not refer to a paper.
+authors:
+  - family-names: Meukam
+    given-names: Arnaud
+    orcid: https://orcid.org/0009-0002-3651-759X
+license: Apache-2.0
+repository-code: https://github.com/ameukam/x-etcd
+version: 0.1.0-research
+abstract: >-
+  An experimental implementation of the etcd v3 protocol with a dedicated
+  Raft write-ahead log, revisioned multi-version storage and pluggable
+  backends. Includes fault-injection tests and a comparative workload driver.
+keywords:
+  - distributed storage
+  - Raft
+  - crash recovery
+  - MVCC
+  - Kubernetes

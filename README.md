@@ -24,11 +24,15 @@ go test -race -count=1 ./internal/api/... ./storage/... ./mvcc/... ./cmd/... ./s
 golangci-lint run ./...
 ```
 
-## Reproducible Benchmarks & Research Journal
+## Research baseline and local checks
 
-- **[Research & Engineering Journal (`docs/journal.md`)](docs/journal.md)**: Formal crash-durability invariants (`I1`–`I8`), chronological engineering log, empirical 3-node HA Raft A/B results vs upstream `etcd v3.7.4`, verification matrix, threats to validity, and open research questions.
+The 65,000-node figure is a design target, not a demonstrated scale limit. `v0.1.0-research` is a review snapshot, not an assurance of production readiness. See the [research protocol](docs/research.md) for what the local tests and historical comparisons can establish. Use [CITATION.cff](CITATION.cff) to cite the software.
+
+Follow [Contributing](CONTRIBUTING.md) to enable the staged-tree research gate, replay a trusted revision and inspect its evidence. These checks are local and separate from CI.
+
+- **[Research & Engineering Journal (`docs/journal.md`)](docs/journal.md)**: Proposed crash-durability invariants (`I1`–`I8`), chronological engineering log, historical 3-node HA Raft A/B results vs upstream `etcd v3.7.4`, verification matrix, threats to validity, and open research questions.
 - **[Architecture Overview (`docs/architecture.md`)](docs/architecture.md)**: Subsystem summary and repository layout.
-- **Reproduce the 3-node HA Raft A/B suite** (requires upstream `etcd` in `PATH`):
+- **Run a new 3-node HA Raft comparison** (requires upstream `etcd` in `PATH`; not a replay of unarchived historical data):
 
 ```bash
 ROUNDS=3 ETCD_BIN="$(command -v etcd)" ./benchmarking/run_ab_etcd.sh

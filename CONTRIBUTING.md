@@ -1,0 +1,32 @@
+# Contributing to x-etcd
+
+Describe the observable failure or research question first. For durability and concurrency changes, name the affected [invariant](docs/journal.md), the failure sequence, and what the client observed before and after recovery. Include a regression test that fails on the previous behavior. For measurement changes, define the workload, denominator, control, stop condition and rejection criterion before collecting data. Do not mix changes to the store and the benchmark in one comparison.
+
+## Local research gate
+
+Review the hooks before enabling them. Use a full clone with Git, a Go toolchain matching `go.mod`, cgo with RocksDB headers and libraries, ShellCheck, `shasum`, and Python 3.12. The following one-time setup uses `uv` and may download dependencies. Run from the repository root:
+
+```sh
+go mod download
+cff="$(git rev-parse --absolute-git-dir)/research/cff"
+uv venv --python 3.12 "$cff"
+uv pip install --python "$cff/bin/python" 'cffconvert==2.0.0' 'setuptools<81'
+```
+
+Alternatively put `cffconvert` on `PATH`. Use a system RocksDB installation, or put its `include` and `lib` under `research/native/rocksdb` in the same Git directory with its dynamic dependencies resolved. If you already have hooks, integrate the checks instead of overriding them. Otherwise enable the local hooks once:
+
+```sh
+git config --local core.hooksPath .githooks
+```
+
+- `python3 hack/verify-research.py` checks the working documents without running Go tests or issuing a receipt.
+- `./hack/check-commit.sh` checks the exact staged tree. Commit, automatic merge and `git am` hooks run this gate. It validates CFF, checks links and the journal tables, runs the [selected race-enabled tests](docs/research.md), and requires an actual pass for every listed test. Toolchain and module downloads are disabled during the run. Only execute trusted snapshots. The hooks are not a sandbox.
+- `./hack/check-commit.sh REVISION` validates an already reviewed revision. The push hook requires local passing receipts for every outgoing tree after the [pre-gate history](https://github.com/ameukam/x-etcd/commit/16a5bb57eb310d150ee339970e7667410432d317), including intermediate commits. It never runs historical code. Identical trees share a receipt. A local hook is bypassable, not an attestation from a reviewer.
+
+The gate prints the private evidence directory under the Git directory. Inspect `tests.jsonl` and `environment.txt`; verify `sha256` from that directory with `shasum -a 256 -c sha256`. Keep failed attempts. Never submit unredacted logs, credentials or cloud resource identifiers. If a deliberately changed expectation fails, explain the discrepancy and update the test and research record together.
+
+The gate supplements, not replaces, the existing Go presubmits. Run `./hack/verify-test.sh` for the wider local suite and `./hack/verify-lint.sh` in a clean checkout for full linting; the latter runs `go mod tidy`. The nested Kubernetes module, full A/B runs and live infrastructure are not part of this gate. No cloud environment is required.
+
+## Review and rights
+
+Report the commit, tool versions, exact commands, evidence location, known limitations and negative results. Follow the [research protocol](docs/research.md) for independent review and disclosure. Preserve relevant notices and submit only material you can contribute under [Apache-2.0](LICENSE). Obtain consent before adding citation credit. A contribution or a Git identity alone does not establish scientific authorship. Never move a frozen review tag to hide a correction.

@@ -23,4 +23,5 @@
 - `tools/`: Pinned dev/security tool installer (`install-dev-tools.sh`).
 
 ## Research & Engineering Journal
-- `docs/journal.md`: Chronological engineering log, formal durability invariants, empirical A/B benchmarks against `etcd v3.7.4`, verification matrix, threats to validity, and open research questions for academic and community review.
+- [Journal](journal.md): chronological engineering log, proposed durability invariants, historical comparisons with `etcd v3.7.4`, and open questions.
+- [Research protocol](research.md): local evidence for each invariant, experimental limits and publication requirements.

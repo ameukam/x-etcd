@@ -754,32 +754,46 @@ func TestRaftMultiKeyTxnLinearizabilityUnderAsymmetricPartition(t *testing.T) {
 		}(r)
 	}
 
-	// Run 500ms healthy -> blackhole active leader's peer proxy for 1.2s -> heal -> run 1.0s.
+	// Keep the healthy and post-heal workload windows fixed. Only inbound
+	// traffic to the old leader is cut, so its heartbeats can still arrive
+	// until CheckQuorum steps it down. A change to leader 0 is not an election.
 	time.Sleep(500 * time.Millisecond)
 	oldLeaderID := srvs[leaderIdx].cfg.MemberID
-	beforeLC := make([]uint64, len(srvs))
-	for i, s := range srvs {
-		beforeLC[i] = s.RaftLeaderChanges()
-	}
-	proxies[leaderIdx].SetBlackhole(true)
-	time.Sleep(1200 * time.Millisecond)
-	var newLeaderElected bool
-	for i, s := range srvs {
-		if i == leaderIdx {
-			continue
+	for _, s := range srvs {
+		if id := s.raft.leader.Load(); id != oldLeaderID {
+			close(stopCh)
+			wg.Wait()
+			t.Fatalf("before partition member %d reports leader %d, want %d", s.cfg.MemberID, id, oldLeaderID)
 		}
-		if cur := s.raft.leader.Load(); (cur != 0 && cur != oldLeaderID) || s.RaftLeaderChanges() > beforeLC[i] {
-			newLeaderElected = true
+	}
+	first, second := srvs[(leaderIdx+1)%3], srvs[(leaderIdx+2)%3]
+	proxies[leaderIdx].SetBlackhole(true)
+	start := time.Now()
+	poll := time.NewTicker(cfgs[leaderIdx].RaftHeartbeatInterval)
+	var firstLeader, secondLeader uint64
+	var agreed bool
+	for deadline := start.Add(5 * time.Second); time.Now().Before(deadline); {
+		firstLeader = first.raft.leader.Load()
+		secondLeader = second.raft.leader.Load()
+		agreed = firstLeader == secondLeader && (firstLeader == first.cfg.MemberID || firstLeader == second.cfg.MemberID)
+		if agreed {
 			break
 		}
+		<-poll.C
 	}
+	elapsed := time.Since(start)
+	poll.Stop()
 	proxies[leaderIdx].SetBlackhole(false)
+	if !agreed {
+		close(stopCh)
+		wg.Wait()
+		t.Fatalf("no quorum agreement while partitioning leader %d: members %d and %d reported %d and %d",
+			oldLeaderID, first.cfg.MemberID, second.cfg.MemberID, firstLeader, secondLeader)
+	}
+	t.Logf("partitioned leader %d; survivors agreed on leader %d after %s", oldLeaderID, firstLeader, elapsed)
 	time.Sleep(1000 * time.Millisecond)
 	close(stopCh)
 	wg.Wait()
-	if !newLeaderElected {
-		t.Fatalf("expected TCP blackhole on leader %d to trigger leader failover on surviving quorum", oldLeaderID)
-	}
 	if transfers.Load() < 5 || len(events) < 20 {
 		t.Fatalf("too few completed multi-key ops across partition+heal: transfers=%d events=%d", transfers.Load(), len(events))
 	}
@@ -814,5 +828,5 @@ func TestRaftMultiKeyTxnLinearizabilityUnderAsymmetricPartition(t *testing.T) {
 			t.Fatalf("post-heal divergence: node 1 has (%s,%s) vs node %d has (%s,%s)", wantA, wantB, i+1, gotA, gotB)
 		}
 	}
-	t.Logf("multi-key partition linearizability verified: %d events, %d atomic transfers, final=(%s,%s)", len(events), transfers.Load(), wantA, wantB)
+	t.Logf("partition: revision order, balance and convergence checked for %d events, %d transfers, final=(%s,%s)", len(events), transfers.Load(), wantA, wantB)
 }

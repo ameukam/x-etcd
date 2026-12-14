@@ -1,0 +1,79 @@
+#!/bin/sh
+# Copyright The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+set -eu
+umask 077
+case $# in
+    0) tree=$(git write-tree) ;;
+    1) tree=$(git rev-parse --verify --end-of-options "$1^{tree}") ;;
+    *) echo 'Usage: check-commit.sh [trusted-revision]' >&2; exit 2 ;;
+esac
+state=$(git rev-parse --absolute-git-dir)/research
+if [ -d "$state/native/rocksdb" ]; then
+    export CGO_CFLAGS="-I$state/native/rocksdb/include ${CGO_CFLAGS:-}"
+    export CGO_LDFLAGS="-L$state/native/rocksdb/lib ${CGO_LDFLAGS:-}"
+fi
+if [ -x "$state/cff/bin/cffconvert" ]; then
+    export PATH="$state/cff/bin:$PATH"
+fi
+if ! command -v cffconvert >/dev/null; then
+    echo 'Install cffconvert for citation validation; see CONTRIBUTING.md.' >&2
+    exit 1
+fi
+# Do not inherit a workspace, build filter, private proxy exception or test wrapper.
+export GOWORK=off GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none GOFLAGS='' GOENV=off
+
+# Read the selected tree, never the developer's unstaged files. Use a private
+# index so partial commits and alternate Git indexes need no stash or reset.
+snapshot=$(mktemp -d)
+trap 'rm -rf "$snapshot"' EXIT
+(
+    export GIT_INDEX_FILE="$snapshot/index"
+    git read-tree "$tree"
+    git checkout-index --all --ignore-skip-worktree-bits --prefix="$snapshot/source/"
+)
+mkdir -p "$state/runs" "$state/passed"
+run=$(mktemp -d "$state/runs/$tree.XXXXXXXX")
+printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
+(
+    cd "$snapshot/source"
+    cffconvert --validate -i CITATION.cff
+    shellcheck hack/check-commit.sh .githooks/pre-*
+    {
+        printf 'tree=%s\n' "$tree"
+        date -u '+start=%Y-%m-%dT%H:%M:%SZ'
+        go version
+        go env GOOS GOARCH CGO_ENABLED
+        python3 --version
+        cffconvert --version
+    } >"$run/environment.txt"
+    python3 hack/verify-research.py --run "$run/tests.jsonl" || {
+        if [ -f "$run/tests.jsonl" ]; then
+            tail -15 "$run/tests.jsonl" >&2
+        fi
+        exit 1
+    }
+    cd "$run"
+    date -u '+end=%Y-%m-%dT%H:%M:%SZ' >>environment.txt
+    shasum -a 256 environment.txt tests.jsonl >sha256
+    shasum -a 256 -c sha256
+)
+if [ "$#" -eq 0 ] && [ "$(git write-tree)" != "$tree" ]; then
+    echo 'Index changed during validation; retry the commit.' >&2
+    exit 1
+fi
+# Publish the receipt only after the entire evidence bundle has passed.
+printf '%s\n' "${run##*/}" >"$run/receipt"
+mv "$run/receipt" "$state/passed/$tree"
