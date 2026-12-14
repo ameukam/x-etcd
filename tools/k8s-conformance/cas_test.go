@@ -98,6 +98,12 @@ func checkStoredKey(cli *clientv3.Client, prefix string) storagetesting.KeyValid
 
 func startStore(t *testing.T, bin string) (context.Context, *wrapStore, *kubernetes.Client) {
 	t.Helper()
+	kcli := startClient(t, bin)
+	return context.Background(), newPodStore(t, kcli, nil), kcli
+}
+
+func startClient(t *testing.T, bin string) *kubernetes.Client {
+	t.Helper()
 	port := freePort(t)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	dataDir := filepath.Join(t.TempDir(), "pebble")
@@ -138,7 +144,11 @@ func startStore(t *testing.T, bin string) (context.Context, *wrapStore, *kuberne
 		t.Fatalf("failed to connect to %s at %s: %v", bin, addr, err)
 	}
 	t.Cleanup(func() { _ = kcli.Close() })
+	return kcli
+}
 
+func newPodStore(t *testing.T, kcli *kubernetes.Client, compactor etcd3.Compactor) *wrapStore {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	_ = example.AddToScheme(scheme)
 	_ = examplev1.AddToScheme(scheme)
@@ -149,7 +159,7 @@ func startStore(t *testing.T, bin string) (context.Context, *wrapStore, *kuberne
 
 	s, err := etcd3.New(
 		kcli,
-		nil,
+		compactor,
 		codec,
 		func() runtime.Object { return &example.Pod{} },
 		func() runtime.Object { return &example.PodList{} },
@@ -164,7 +174,8 @@ func startStore(t *testing.T, bin string) (context.Context, *wrapStore, *kuberne
 	if err != nil {
 		t.Fatalf("etcd3.New: %v", err)
 	}
-	return context.Background(), &wrapStore{Interface: s, mt: mt}, kcli
+	t.Cleanup(s.Close)
+	return &wrapStore{Interface: s, mt: mt}
 }
 
 // Both backends run the same five upstream storage cases and a separate v3

@@ -343,6 +343,7 @@ type Store struct {
 	qProbed            bool
 	qFullCh            chan struct{}
 	qTimer             *time.Timer
+	leaseExists        func(id int64) bool
 	onLease            func(key []byte, oldLease, newLease int64)
 	disableCompression atomic.Bool
 }
@@ -397,6 +398,14 @@ func (s *Store) SetCommitHook(fn func(rev int64, events []Event)) {
 func (s *Store) SetWatchActiveFn(fn func() bool) {
 	s.mu.Lock()
 	s.hasWatch = fn
+	s.mu.Unlock()
+}
+
+// SetLeaseValidator installs the server's lease membership check. Membership
+// must stay stable from staging through publication of each write batch.
+func (s *Store) SetLeaseValidator(exists func(id int64) bool) {
+	s.mu.Lock()
+	s.leaseExists = exists
 	s.mu.Unlock()
 }
 
@@ -975,6 +984,14 @@ func (wb *writeBatch) put(req *pb.PutRequest) (*pb.PutResponse, error) {
 	if req.IgnoreLease && prev == nil {
 		return nil, rpctypes.ErrKeyNotFound
 	}
+	leaseID := req.Lease
+	if req.IgnoreLease {
+		leaseID = prev.Lease
+	}
+	// Check only executed puts, including nested transaction branches.
+	if leaseID != 0 && wb.s.leaseExists != nil && !wb.s.leaseExists(leaseID) {
+		return nil, rpctypes.ErrLeaseNotFound
+	}
 
 	r := wb.nextRev()
 	var keyBytes []byte
@@ -993,10 +1010,6 @@ func (wb *writeBatch) put(req *pb.PutRequest) (*pb.PutResponse, error) {
 		copy(valBytes, req.Value)
 	}
 
-	leaseID := req.Lease
-	if req.IgnoreLease {
-		leaseID = prev.Lease
-	}
 	kv := &mvccpb.KeyValue{
 		Key:            keyBytes,
 		Value:          valBytes,

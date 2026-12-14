@@ -190,6 +190,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	st.SetCommitHook(s.watches.Notify)
 	st.SetWatchActiveFn(s.watches.HasWatchers)
+	st.SetLeaseValidator(s.leases.exists)
 	st.SetLeaseHook(s.leases.OnKeyLeaseChange)
 	return s, nil
 }
@@ -446,6 +447,8 @@ func (s *Server) Put(ctx context.Context, req *pb.PutRequest) (*pb.PutResponse, 
 		resp.Header = s.header(res.rev)
 		return resp, nil
 	}
+	s.leases.applyMu.RLock()
+	defer s.leases.applyMu.RUnlock()
 	resp, rev, err := s.store.Put(req)
 	if err != nil {
 		return nil, err
@@ -626,6 +629,8 @@ func (s *Server) DeleteRange(ctx context.Context, req *pb.DeleteRangeRequest) (*
 		resp.Header = s.header(res.rev)
 		return resp, nil
 	}
+	s.leases.applyMu.RLock()
+	defer s.leases.applyMu.RUnlock()
 	resp, rev, err := s.store.DeleteRange(req)
 	if err != nil {
 		return nil, err
@@ -665,6 +670,9 @@ func (s *Server) Txn(ctx context.Context, req *pb.TxnRequest) (*pb.TxnResponse, 
 			populateTxnHeaders(resp, resp.Header)
 			return resp, nil
 		}
+	} else {
+		s.leases.applyMu.RLock()
+		defer s.leases.applyMu.RUnlock()
 	}
 	resp, rev, err := s.store.Txn(req)
 	if err != nil {

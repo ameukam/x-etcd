@@ -77,6 +77,10 @@ type renewReq struct {
 }
 
 type leaseManager struct {
+	// Raft orders grants, KV batches and revocations in its apply loop.
+	// Standalone KV writers share this lock through their post-commit
+	// attachment hooks; a revoke must not snapshot keys in the middle.
+	applyMu  sync.RWMutex
 	mu       sync.RWMutex
 	leases   map[int64]*leaseRecord
 	expHeap  leaseHeap
@@ -234,6 +238,13 @@ func (lm *leaseManager) expireDue(now time.Time) {
 	}
 }
 
+func (lm *leaseManager) exists(id int64) bool {
+	lm.mu.RLock()
+	_, ok := lm.leases[id]
+	lm.mu.RUnlock()
+	return ok
+}
+
 func (lm *leaseManager) OnKeyLeaseChange(key []byte, oldLease, newLease int64) {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
@@ -251,6 +262,10 @@ func (lm *leaseManager) OnKeyLeaseChange(key []byte, oldLease, newLease int64) {
 }
 
 func (lm *leaseManager) grant(id, ttl int64, extraOp *storage.WriteOp) (*leaseRecord, error) {
+	if lm.server.raft == nil {
+		lm.applyMu.Lock()
+		defer lm.applyMu.Unlock()
+	}
 	if ttl <= 0 {
 		ttl = 1
 	}
@@ -306,6 +321,10 @@ func (lm *leaseManager) grant(id, ttl int64, extraOp *storage.WriteOp) (*leaseRe
 }
 
 func (lm *leaseManager) revoke(id int64, extraOp *storage.WriteOp) (int64, error) {
+	if lm.server.raft == nil {
+		lm.applyMu.Lock()
+		defer lm.applyMu.Unlock()
+	}
 	lm.mu.Lock()
 	rec, ok := lm.leases[id]
 	if !ok {
