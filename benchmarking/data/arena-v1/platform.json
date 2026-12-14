@@ -1,0 +1,26 @@
+{
+  "region": "u-france-east1",
+  "zone": "u-france-east1-a",
+  "platform": "S3NS",
+  "type": "c4-standard-16",
+  "storage": {
+    "type": "hyperdisk-balanced",
+    "size_gb": 100,
+    "provisioned_iops": 3600,
+    "provisioned_throughput": 290,
+    "physical_block_size_bytes": 4096
+  },
+  "source_image": "debian-12--tpc-20261208-2346",
+  "interfaces": [
+    {
+      "stackType": "IPV4_ONLY",
+      "nicType": "GVNIC"
+    }
+  ],
+  "created": "2026-12-14T08:36:21.007-08:00",
+  "termination": "DELETE",
+  "maximum_seconds": 8700,
+  "initial_maximum_seconds": 10200,
+  "second_start": "2026-12-14T08:55:13.710-08:00",
+  "maximum_per_process": 4
+}

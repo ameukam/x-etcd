@@ -19,7 +19,8 @@ mkdir "${1:?new directory outside the checkout}"
 out=$(cd "$1" && pwd)
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# Module-cache subdirectories retain read-only modes in the private copy.
+trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
 export GOWORK=off GOPROXY=off GONOPROXY=none GOSUMDB=off GOTOOLCHAIN=local GOFLAGS='' GOENV=off
 export GOOS=linux GOARCH=amd64 CGO_ENABLED=0
 module=go.etcd.io/etcd/server/v3
@@ -66,7 +67,8 @@ build x-etcd-delay -mod=readonly -overlay="$work/x.json" ./cmd/x-etcd
         -require=google.golang.org/genproto/googleapis/api@v0.0.0-20260921155816-b14227669459 \
         -require=google.golang.org/genproto/googleapis/rpc@v0.0.0-20260921155816-b14227669459
     build etcd -mod=mod "$module"
-    go mod edit -replace="$module=$work/upstream"
+    # Go embeds the replacement path in build information even with -trimpath.
+    go mod edit -replace="$module=../upstream"
     build etcd-delay -mod=mod -overlay="$work/e.json" "$module"
 )
 cp benchmarking/arena/run.py "$out/"

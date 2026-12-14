@@ -21,7 +21,15 @@
       "contrast": [],
       "protocol": "docs/list-paired.md",
       "challenge": "docs/robustness.md",
-      "data": ["list-pilot-v1", "list-paired-v1", "list-repeat-v1-s1", "list-repeat-v1-s2", "lease-pressure-v1", "headroom-v1", "pulse-v1"],
+      "data": ["list-pilot-v1", "list-paired-v1", "list-repeat-v1-s1", "list-repeat-v1-s2", "lease-pressure-v1", "headroom-v1", "pulse-v1", "arena-v1"],
+      "arena": {
+        "protocol": "docs/arena.md",
+        "registered": "f1dbf365ed1234920f86d4892a48c6c0c83b543a",
+        "source": "7bcff0ec0679a57e4ece88c132e683b81b6a1c1a",
+        "capture": "benchmarking/data/arena-v1",
+        "manifest_sha256": "24d246c3eeb622937adcb11f2ff15e7f497e9ef3ad11b94d12c8b54a01b1c8f3",
+        "replay": "python3 -B benchmarking/arena_report.py benchmarking/data/arena-v1"
+      },
       "pulse": {
         "protocol": "docs/pulse.md",
         "registered": "4dcd5ee53f04f2abbe7735a010dec38d4e8d10e4",
@@ -60,7 +68,7 @@
         "primary": "p99_ms",
         "decision": "xetcd_lower"
       },
-      "limit": "One host, short serial windows and no established independence between sessions. No general performance claim or CPU recommendation."
+      "limit": "Single-host studies with short windows. Keep development and S3NS runs separate. No established independence, general performance claim or CPU recommendation."
     },
     "Q4": {
       "evidence": ["C5", "C8"],

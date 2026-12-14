@@ -308,6 +308,25 @@ def check_renewal(name, study):
         print('Replayed both scheduler controls, nine RPC cells and seven sets of voter deltas.', flush=True)
 
 
+def check_arena(study):
+    script = 'benchmarking/arena_report.py'
+    require(study['protocol'] == 'docs/arena.md' and study['capture'] == 'benchmarking/data/arena-v1'
+            and study['replay'] == f"python3 -B {script} {study['capture']}", 'S3NS protocol')
+    capture = frozen_capture('arena-v1', study['manifest_sha256'])
+    page = ROOT / study['protocol']
+    rows(page)
+    article = page.read_text()
+    build = (capture / 'build-info.txt').read_text()
+    require(all(study[k] in article for k in ('registered', 'source', 'manifest_sha256'))
+            and build.count('vcs.revision=' + study['source']) == build.count('vcs.modified=false') == 3
+            and build.count(': go1.27.5\n') == build.count('GOOS=linux') == build.count('GOARCH=amd64')
+            == build.count('CGO_ENABLED=0') == 5
+            and build.count('mod\tgo.etcd.io/etcd/server/v3\tv3.7.3') == 2, 'S3NS build provenance')
+    replay = subprocess.check_output([sys.executable, '-B', str(ROOT / script), str(capture)])
+    require(replay.decode().strip() in article, 'S3NS matched-work results differ')
+    print('Replayed both S3NS blocks, including all scheduled slots, operation samples, faults and costs.', flush=True)
+
+
 def check_registry(claims):
     registry = json.loads((ROOT / 'docs/claims.json').read_text())
     text = (ROOT / 'docs/research.md').read_text().split('## Questions and evidence\n')[1].split('\n## ')[0]
@@ -324,6 +343,7 @@ def check_registry(claims):
     require(registry['questions']['Q3']['challenge'] == 'docs/robustness.md', 'missing crossover protocol')
     check_crossover(registry['questions']['Q3'])
     check_pressure(registry['questions']['Q3']['pressure'], restart)
+    check_arena(registry['questions']['Q3']['arena'])
     for name in ('headroom', 'pulse'):
         check_renewal(name, registry['questions']['Q3'][name])
     for name, question in registry['questions'].items():
@@ -341,7 +361,8 @@ def check_registry(claims):
         profiles.update(references | controls)
     require(linked == claims.keys() and profiles == recovery.PROFILES.keys(), 'incomplete claim or profile links')
     require(datasets == {'lease-election-v1', 'list-pilot-v1', 'list-paired-v1',
-                         'list-repeat-v1-s1', 'list-repeat-v1-s2', 'lease-pressure-v1', 'headroom-v1', 'pulse-v1'},
+                         'list-repeat-v1-s1', 'list-repeat-v1-s2', 'lease-pressure-v1', 'headroom-v1', 'pulse-v1',
+                         'arena-v1'},
             'incorrect frozen datasets')
     registry['claims'] = claims
     return registry

@@ -1,0 +1,6 @@
+2026-12-14T16:56:50.656515Z Starting fstrim
+2026-12-14T16:57:27.593246Z Finished fstrim
+2026-12-14T16:59:59.652543Z Starting apt-daily-upgrade
+2026-12-14T17:00:01.265213Z Finished apt-daily-upgrade
+2026-12-14T17:10:17.912518Z Starting systemd-tmpfiles-clean
+2026-12-14T17:10:17.960957Z Finished systemd-tmpfiles-clean

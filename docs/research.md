@@ -10,6 +10,8 @@
 3. What is the cost of separating Raft persistence, apply and MVCC reads? Measure service rate, tail latency, memory, disk, errors and elections together. An increase in throughput accompanied by more failed requests or fewer delivered events is not an improvement at equal service quality.
 4. What evidence distinguishes a delayed election from a conflicting leader or an observer lagging behind? Separate durable voting, eventual agreement, observations within five seconds and actual lease operations. Do not equate any two of these outcomes.
 
+[The S3NS crossover](arena.md) extends Q3 on a separate Linux guest. It compares both implementations at fixed arrival schedules and excludes incomplete delivery from latency and cost comparisons. Do not pool it with the development-host measurements.
+
 ## Local evidence matrix
 
 These are executable probes for the [journal's proposed invariants](journal.md), not proofs. Each row names the exact Go package and top-level tests required by the [local gate](../hack/check-commit.sh). The last column names a limit or an additional experiment. A missing, skipped or failing probe cannot count as a pass.
