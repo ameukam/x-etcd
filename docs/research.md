@@ -54,7 +54,13 @@ The revised [partition test](../server/raft_linearizability_test.go) checks the 
 
 Sections 4.2–4.4 of the journal describe three different builds, each with three paired rounds on **one host**. Section 4.5 describes one cross-zone comparison. The observations are not interchangeable. The local validator checks nine workload rows per table, the printed medians against rounded run lists, and the reported throughput and p99 ratios against the displayed precision. It checks consistency, **not** measurement authenticity. It does not recover the raw samples, verify historical binaries or infer the cause of a speedup. The paired mean is a different statistic from the ratio of medians. Never average those two figures.
 
-For new comparisons, predeclare the workload, client concurrency, object sizes, warmup, sample period, minimum successful operations, error policy and stopping rule. Use a disposable loopback testbed. Record both binary digests, toolchains, exact source revisions, CPU and memory limits, filesystem, sync policy, compression, configuration, workload order and seed. The [existing runner](../benchmarking/run_ab_etcd.sh) always runs upstream first within a round. This does not control order effects. Counterbalance order in a separate experiment before making causal claims.
+For new comparisons, predeclare the workload, client concurrency, object sizes, warmup, sample period, minimum successful operations, error policy and stopping rule. Use an isolated, disposable loopback testbed: the plaintext ports are not private from other local processes. Record binary digests, toolchains, exact source revisions, CPU and memory limits, filesystem, sync policy, compression, configuration, workload order and seed.
+
+### Paired loopback protocol
+
+The [runner](../benchmarking/run_ab_etcd.sh) records `plan.txt` before starting any cluster. Its first row gives round count, smoke flag, W4 sample count and W5 offered rate. Each remaining row gives the backend and round. A round runs both backends sequentially on fresh three-member clusters. Upstream starts odd rounds and x-etcd starts even rounds. The default is four rounds; use an even number from 2 to 30. One round is allowed only for a smoke check. The workload sequence within a cluster stays fixed. There is no discarded warmup. Stop on the first invalid run and retain it. Do not select successful rounds from several attempts.
+
+Treat one round, not one operation, as the unit of comparison. The [analyzer](../benchmarking/analyze_ab.py) reports every within-round x-etcd/upstream ratio, the median of those ratios and the medians by starting backend. A rate ratio above one favors x-etcd; a p99 ratio below one favors x-etcd. These are not ratios of separately computed medians. A shift between order groups warrants investigation, not attribution. Deterministic alternation balances position but cannot eliminate drift, cache carryover, client saturation, host sharing or dependence across rounds. Four rounds are not a sample-size justification or a basis for a population confidence interval.
 
 The revised [driver](../cmd/x-etcd-ab/) and runner change three estimands. Do not pool new and historical measurements:
 
@@ -62,9 +68,17 @@ The revised [driver](../cmd/x-etcd-ab/) and runner change three estimands. Do no
 - **W5:** offer the same fixed CAS schedule to each backend (default 1,000/s for eight seconds). Separate offered arrivals, attempts, completions, errors, start lag and missed slots. Include scheduling delay in CAS latency and drain time in the LIST denominator. Reject overload and errors rather than silently comparing different loads. This does not control every dimension of interference.
 - **W6:** measure unique deliveries on every subscription across the connections, including a terminal fence on each. Report unique deliveries/s separately from time between starting a Put and receiving its event. Reject gaps, duplicates, invalid events and incomplete streams. This is not a server-only propagation delay.
 
-Set `RESULTS_DIR` to a new private directory on persistent local storage. The runner retains JSON, logs, metrics, commands, binary hashes and order, including failed attempts. It deletes temporary binaries and member data. Keep the per-round samples and configurations; do not treat operations within a round as independent repetitions. Retain failures, report censoring, counterbalance order and archive the transformation into each table. Neither a single WAN run nor a KWOK workload estimates a production scale limit.
+Set `RESULTS_DIR` to a new private directory on persistent local storage. The runner retains client JSON, logs, metrics, commands, binary hashes, analyzer, planned and observed order, including failed attempts. It deletes temporary binaries and member data. Only W4 retains all latency samples. The other quantiles are producer summaries, not independently recomputable from per-operation timings. Neither a single WAN run nor a KWOK workload estimates a production scale limit.
 
-For a plumbing check only, run `SMOKE=1 ROUNDS=1 W4_SAMPLES=3 W5_WRITE_RATE=32 ETCD_BIN=/path/to/etcd ./benchmarking/run_ab_etcd.sh`. Smoke output is ineligible for performance claims.
+For a plumbing check only, run `SMOKE=1 ROUNDS=2 W4_SAMPLES=1000 W5_WRITE_RATE=32 ETCD_BIN=/path/to/etcd ./benchmarking/run_ab_etcd.sh`. This uses 100 LIST keys and shortened windows. It checks both orders but is ineligible for performance claims even with 1,000 observations.
+
+From the matching trusted checkout, replay a completed capture without launching any cluster. Use the same Python version as the capture. A missing run, reordered pair, inconsistent rate or altered W4 quantile must fail. Checksums detect accidental changes; they do not prove authenticity. Inspect `status.txt` for `exit=0` and review the logs for confounders. Replay on the same host is not independent reproduction.
+
+```sh
+set -eo pipefail
+(cd "$RESULTS_DIR" && shasum -a 256 -c sha256)
+python3 -B benchmarking/analyze_ab.py "$RESULTS_DIR" | cmp - "$RESULTS_DIR/summary.txt"
+```
 
 Local smoke provenance: the upstream server was built from cached `go.etcd.io/etcd/server/v3` v3.7.3 in a separate module with gRPC v1.84.0 and `genproto/googleapis/{api,rpc}` v0.0.0-20260921155816-b14227669459. The original dependency versions were not all cached. This is neither the historical v3.7.4 binary nor a release-binary comparison.
 

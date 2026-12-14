@@ -35,7 +35,7 @@ Follow [Contributing](CONTRIBUTING.md) to enable the staged-tree research gate, 
 - **Run a new 3-node HA Raft comparison** (requires upstream `etcd` in `PATH`; not a replay of unarchived historical data):
 
 ```bash
-ROUNDS=3 ETCD_BIN="$(command -v etcd)" ./benchmarking/run_ab_etcd.sh
+ROUNDS=4 ETCD_BIN="$(command -v etcd)" ./benchmarking/run_ab_etcd.sh
 ```
 
 ## License

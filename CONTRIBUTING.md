@@ -30,6 +30,8 @@ git config --local core.hooksPath .githooks
 
 The gate prints the private evidence directory under the Git directory. Inspect `tests.jsonl`, `environment.txt`, `java.txt`, `inputs.txt`, `model.tsv` and each TLC log. Both [reference checks and all negative controls](docs/model/README.md) are mandatory. Verify `sha256` from that directory with `shasum -a 256 -c sha256`. Keep failed attempts. Never submit unredacted logs, credentials or cloud resource identifiers. If a deliberately changed expectation fails, explain the discrepancy and update the test and research record together.
 
+The gate exercises the [paired comparison analyzer](benchmarking/analyze_ab.py) with `python3 -B -m unittest discover -s benchmarking -p test_analyze_ab.py -v`. Inspect `analysis-tests.txt` for the order, partial-run, sample, and matched-load controls. This does not start a benchmark.
+
 The gate supplements, not replaces, the existing Go presubmits. Run `./hack/verify-test.sh` for the wider local suite and `./hack/verify-lint.sh` in a clean checkout for full linting; the latter runs `go mod tidy`. The nested Kubernetes module, full A/B runs and live infrastructure are not part of this gate. No cloud environment is required.
 
 ## Review and rights

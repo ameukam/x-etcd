@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
 # Disposable loopback clusters. Run from the repository root, e.g.:
-# RESULTS_DIR="$PWD/new-results" ROUNDS=3 W4_SAMPLES=2000 W5_WRITE_RATE=1000 ./benchmarking/run_ab_etcd.sh
-# SMOKE=1 ROUNDS=1 W5_WRITE_RATE=32 ./benchmarking/run_ab_etcd.sh  # not research data
+# RESULTS_DIR="$PWD/new-results" ROUNDS=4 W4_SAMPLES=2000 W5_WRITE_RATE=1000 ./benchmarking/run_ab_etcd.sh
+# SMOKE=1 ROUNDS=2 W5_WRITE_RATE=32 ./benchmarking/run_ab_etcd.sh  # not research data
 set -euo pipefail
 umask 077
 
-ROUNDS=${ROUNDS:-3}
 SMOKE=${SMOKE:-0}
-W5_WRITE_RATE=${W5_WRITE_RATE:-1000}
 if [[ $SMOKE == 1 ]]; then
+  ROUNDS=${ROUNDS:-2}
   W4_SAMPLES=${W4_SAMPLES:-3}
+  W5_WRITE_RATE=${W5_WRITE_RATE:-32}
 else
+  ROUNDS=${ROUNDS:-4}
   W4_SAMPLES=${W4_SAMPLES:-2000}
+  W5_WRITE_RATE=${W5_WRITE_RATE:-1000}
 fi
 if [[ ! $ROUNDS =~ ^[1-9][0-9]?$ || $ROUNDS -gt 30 || ! $SMOKE =~ ^[01]$ ||
       ! $W5_WRITE_RATE =~ ^[1-9][0-9]{0,6}$ || $W5_WRITE_RATE -gt 1000000 ||
-      ! $W4_SAMPLES =~ ^[1-9][0-9]*$ || ($SMOKE == 0 && $W4_SAMPLES -lt 1000) ]]; then
-  echo 'error: ROUNDS=1..30 SMOKE=0|1 W5_WRITE_RATE=1..1000000 W4_SAMPLES>=1000 (>=1 for smoke)' >&2
+      ! $W4_SAMPLES =~ ^[1-9][0-9]*$ || ($SMOKE == 0 && $W4_SAMPLES -lt 1000) ]] ||
+   ((ROUNDS % 2 && !(SMOKE && ROUNDS == 1))); then
+  echo 'error: ROUNDS must be even (2..30; 1 allowed for smoke), SMOKE=0|1 W5_WRITE_RATE=1..1000000 W4_SAMPLES>=1000 (>=1 for smoke)' >&2
   exit 2
 fi
 ETCD_BIN=$(command -v "${ETCD_BIN:-etcd}" || true)
@@ -52,6 +55,8 @@ cleanup() {
   stop_procs
   rm -rf -- "$ROOT"
   printf 'exit=%d finished=%s\n' "$rc" "$(date -u +%FT%TZ)" >>"$RESULTS_DIR/status.txt"
+  # The manifest covers the completed attempt, including the final status.
+  (cd "$RESULTS_DIR" && shasum -a 256 ./* >sha256)
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -84,10 +89,22 @@ scrape_summary() {
 
 printf 'started=%s\n' "$(date -u +%FT%TZ)" >"$RESULTS_DIR/status.txt"
 cp "$0" "$RESULTS_DIR/runner.sh"
+cp benchmarking/analyze_ab.py "$RESULTS_DIR/"
+# Record the complete schedule before building or starting either cluster.
+{
+  printf '%s %s %s %s\n' "$ROUNDS" "$SMOKE" "$W4_SAMPLES" "$W5_WRITE_RATE"
+  for ((r=1; r<=ROUNDS; r++)); do
+    if ((r % 2)); then
+      printf 'etcd %d\nxetcd %d\n' "$r" "$r"
+    else
+      printf 'xetcd %d\netcd %d\n' "$r" "$r"
+    fi
+  done
+} >"$RESULTS_DIR/plan.txt"
 {
   printf 'ROUNDS=%s SMOKE=%s W4_SAMPLES=%s W5_WRITE_RATE=%s\n' "$ROUNDS" "$SMOKE" "$W4_SAMPLES" "$W5_WRITE_RATE"
   printf 'GOMAXPROCS=%s GOMEMLIMIT=%s\n' "${GOMAXPROCS:-default}" "${GOMEMLIMIT:-default}"
-  echo 'Order: upstream then x-etcd within each round; no randomized order or excluded warmup.'
+  echo 'Alternating backend order; fixed workload order; no excluded warmup.'
   uname -srm
   go version
   go env GOOS GOARCH CGO_ENABLED
@@ -174,62 +191,16 @@ PY
   fi
 }
 
-for ((r=1; r<=ROUNDS; r++)); do
-  run_cluster etcd "$r" "$((30000 + r*1000))"
-  run_cluster xetcd "$r" "$((35000 + r*1000))"
-done
+{
+  read -r _ <&3
+  while read -r backend r <&3; do
+    if [[ $backend == etcd ]]; then
+      base=30000
+    else
+      base=35000
+    fi
+    run_cluster "$backend" "$r" "$((base + r*1000))"
+  done
+} 3<"$RESULTS_DIR/plan.txt"
 
-python3 - "$RESULTS_DIR" "$ROUNDS" "$SMOKE" "$W4_SAMPLES" "$W5_WRITE_RATE" <<'PY' | tee "$RESULTS_DIR/summary.txt"
-import json, math, sys
-from pathlib import Path
-from statistics import median
-
-root = Path(sys.argv[1])
-rounds, smoke, samples, rate = map(int, sys.argv[2:])
-phases = ['W1', 'W2', 'W3a', 'W3b', 'W4', 'W5a', 'W5b', 'W6a', 'W6b']
-runs = {'etcd': [], 'xetcd': []}
-config = None
-for backend, rows in runs.items():
-    for i in range(1, rounds + 1):
-        label = f'{backend}-r{i}'
-        run = json.loads((root / f'{label}.json').read_text())
-        def require(condition):
-            if not condition:
-                raise SystemExit(f'Rejected incomplete or unmatched run: {label}')
-        require(run['valid'] is True and run['label'] == label and run['leader'] and run['follower'])
-        c = run['config']
-        require(c['smoke'] == bool(smoke) and c['w4_samples'] == samples and c['w5_write_rate'] == rate)
-        require(config is None or c == config)
-        config = c
-        ws = run['workloads']
-        require([w['name'].split('_')[0] for w in ws] == phases)
-        for phase, w in zip(phases, ws):
-            require(w['errors'] == w['overload'] == 0 and w['ops'] > 0)
-            require(all(math.isfinite(w[k]) and w[k] > 0 for k in ('sec', 'ops_sec', 'p50_ms', 'p99_ms')))
-            if not phase.startswith('W6'):
-                require(w['attempts'] == w['ops'])
-            if phase == 'W4':
-                require(len(w['samples_ms']) == w['ops'] == samples)
-            if phase == 'W5a':
-                require(w['offered'] == w['ops'] == rate * c['w5_window_sec'])
-            if phase.startswith('W6'):
-                watch = w['watch']
-                puts, streams = c[phase.lower() + '_puts'], c[phase.lower() + '_watchers']
-                require(watch['expected_deliveries'] == w['ops'] == puts * streams)
-                require(len(watch['streams']) == streams and not watch['fence_error'] and not watch['timed_out'] and watch['put_errors'] == 0)
-                for j, s in enumerate(watch['streams']):
-                    require(s['connection'] == j % c['w6_connections'] and s['unique'] == puts)
-                    require(s['fenced'] and s['invalid'] == s['duplicates'] == 0)
-        rows.append(ws)
-
-print('SMOKE ONLY' if smoke else 'Descriptive only: fixed upstream-first order; no causal inference.')
-print(f'Medians of {rounds} rounds; nearest-rank within rounds, not pooled. Counts are per round.')
-for index, phase in enumerate(phases):
-    for backend, rows in runs.items():
-        ws = [row[index] for row in rows]
-        w = ws[0]
-        def med(key):
-            return median(row[key] for row in ws)
-        counts = ' '.join(f'{key}={[row[key] for row in ws]}' for key in ('offered', 'attempts', 'ops', 'errors', 'overload') if key in w)
-        print(f"{phase:3} {backend:5} {med('ops_sec'):.1f} {w['ops_unit']}/s {w['latency']} p50={med('p50_ms'):.3f}ms p99={med('p99_ms'):.3f}ms {counts}")
-PY
+python3 -B benchmarking/analyze_ab.py "$RESULTS_DIR" | tee "$RESULTS_DIR/summary.txt"

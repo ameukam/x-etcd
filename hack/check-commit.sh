@@ -56,6 +56,12 @@ printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
     cd "$snapshot/source"
     cffconvert --validate -i CITATION.cff
     shellcheck hack/check-commit.sh .githooks/pre-*
+    if [ -f benchmarking/analyze_ab.py ]; then
+        python3 -B -m unittest discover -s benchmarking -p test_analyze_ab.py -v >"$run/analysis-tests.txt" 2>&1 || {
+            cat "$run/analysis-tests.txt" >&2
+            exit 1
+        }
+    fi
     if [ -f hack/recovery.py ]; then
         shellcheck benchmarking/run_ab_etcd.sh
         java -version >"$run/java.txt" 2>&1

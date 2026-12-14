@@ -253,9 +253,8 @@ go test -race -v -count=1 ./server -run 'TestRaftWAL|TestRaftApplyLoopDecoupledF
 # 3. Verify 33-linter static analysis & security checks
 golangci-lint run ./...
 
-# 4. Reproduce the alternating n=3 3-node HA Raft W1-W6b A/B benchmark vs upstream etcd
-#    Uses cmd/x-etcd-ab (workload client) and benchmarking/run_ab_etcd.sh (orchestrator + telemetry).
-ROUNDS=3 ETCD_BIN="$(command -v etcd)" ./benchmarking/run_ab_etcd.sh
+# 4. Start a new order-balanced comparison, not a reconstruction of historical n=3 results.
+ROUNDS=4 ETCD_BIN="$(command -v etcd)" ./benchmarking/run_ab_etcd.sh
 
 # 5. Or run cmd/x-etcd-ab directly against any pre-existing 3-node cluster
 go run ./cmd/x-etcd-ab --label=custom --endpoints=127.0.0.1:25379,127.0.0.1:25479,127.0.0.1:25579
