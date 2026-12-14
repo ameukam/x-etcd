@@ -16,7 +16,7 @@
       "limit": "Fixed command order and sampled histories, not a proof of linearizability."
     },
     "Q3": {
-      "evidence": ["M4", "M5", "M6", "M7", "M8"],
+      "evidence": ["M4", "M5", "M6", "M7", "M8", "M9"],
       "models": [],
       "contrast": [],
       "protocol": "docs/list-paired.md",

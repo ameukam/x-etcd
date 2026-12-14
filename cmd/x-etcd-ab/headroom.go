@@ -22,10 +22,11 @@ import (
 )
 
 type mixedPlan struct {
-	stage   string
-	rate    int
-	writers int
-	window  time.Duration
+	stage    string
+	rate     int
+	writers  int
+	window   time.Duration
+	listRate int
 }
 
 func (p mixedPlan) slots() int { return p.rate * int(p.window/time.Second) }
@@ -58,9 +59,14 @@ func headroomPlan(flags map[string]string, procs int) (mixedPlan, []string, bool
 	default:
 		return p, nil, false
 	}
-	eps := strings.Split(flags["endpoints"], ",")
-	if len(flags) != 4 || len(eps) != members {
-		return p, nil, false
+	eps, ok := localMembers(flags["endpoints"], members)
+	return p, eps, ok && len(flags) == 4
+}
+
+func localMembers(endpoints string, members int) ([]string, bool) {
+	eps := strings.Split(endpoints, ",")
+	if len(eps) != members {
+		return nil, false
 	}
 	// The HTTP listener is always on 127.0.0.1, even for another loopback
 	// client address. Distinct member ports must map to distinct scrapes.
@@ -69,11 +75,11 @@ func headroomPlan(flags map[string]string, procs int) (mixedPlan, []string, bool
 		addr, err := netip.ParseAddrPort(ep)
 		port := addr.Port()
 		if err != nil || !addr.Addr().IsLoopback() || port == 0 || seen[port] || (members == 3 && port > 65533) {
-			return p, nil, false
+			return nil, false
 		}
 		seen[port] = true
 	}
-	return p, eps, true
+	return eps, true
 }
 
 type schedulerResult struct {

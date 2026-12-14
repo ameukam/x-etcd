@@ -4,6 +4,7 @@
 # SMOKE=1 ROUNDS=2 W5_WRITE_RATE=32 ./benchmarking/run_ab_etcd.sh  # not research data
 # PRESSURE=1 RESULTS_DIR="$PWD/pressure-results" ./benchmarking/run_ab_etcd.sh
 # HEADROOM=1 RESULTS_DIR="$PWD/headroom-results" ./benchmarking/run_ab_etcd.sh
+# PULSE=1 RESULTS_DIR="$PWD/pulse-results" ./benchmarking/run_ab_etcd.sh
 set -euo pipefail
 umask 077
 
@@ -13,13 +14,17 @@ LIST_REPEAT=${LIST_REPEAT-0}
 SMOKE=${SMOKE-0}
 PRESSURE=${PRESSURE-0}
 HEADROOM=${HEADROOM-0}
-if [[ ! $LIST_PILOT =~ ^[01]$ || ! $LIST_STUDY =~ ^[01]$ || ! $SMOKE =~ ^[01]$ || ! $LIST_REPEAT =~ ^[012]$ || ! $PRESSURE =~ ^[01]$ || ! $HEADROOM =~ ^[01]$ ]] ||
-   ((LIST_PILOT + LIST_STUDY + SMOKE + PRESSURE + HEADROOM + (LIST_REPEAT != 0) > 1)); then
-  echo 'error: LIST_PILOT=0|1, LIST_STUDY=0|1, LIST_REPEAT=0|1|2, PRESSURE=0|1, HEADROOM=0|1 and SMOKE=0|1 are mutually exclusive' >&2
+PULSE=${PULSE-0}
+if [[ ! $LIST_PILOT =~ ^[01]$ || ! $LIST_STUDY =~ ^[01]$ || ! $SMOKE =~ ^[01]$ || ! $LIST_REPEAT =~ ^[012]$ ||
+      ! $PRESSURE =~ ^[01]$ || ! $HEADROOM =~ ^[01]$ || ! $PULSE =~ ^[01]$ ]] ||
+   ((LIST_PILOT + LIST_STUDY + SMOKE + PRESSURE + HEADROOM + PULSE + (LIST_REPEAT != 0) > 1)); then
+  echo 'error: LIST_PILOT=0|1, LIST_STUDY=0|1, LIST_REPEAT=0|1|2, PRESSURE=0|1, HEADROOM=0|1, PULSE=0|1 and SMOKE=0|1 are mutually exclusive' >&2
   exit 2
 fi
 list_profile=''
-if [[ $PRESSURE == 1 || $HEADROOM == 1 ]]; then
+local_only=$((HEADROOM + PULSE))
+renewals=$((PRESSURE + local_only))
+if ((renewals)); then
   if [[ -n ${ROUNDS+x} || -n ${W4_SAMPLES+x} || -n ${W5_WRITE_RATE+x} || ${GOMAXPROCS-4} != 4 || -n ${GOMEMLIMIT:-} ]]; then
     echo 'error: renewal studies require GOMAXPROCS=4, default GOMEMLIMIT and no workload overrides' >&2
     exit 2
@@ -62,14 +67,14 @@ else
   W4_SAMPLES=${W4_SAMPLES:-2000}
   W5_WRITE_RATE=${W5_WRITE_RATE:-1000}
 fi
-if [[ $PRESSURE == 0 && $HEADROOM == 0 ]] && { [[ ! $ROUNDS =~ ^[1-9][0-9]?$ || $ROUNDS -gt 30 ||
+if ((!renewals)) && { [[ ! $ROUNDS =~ ^[1-9][0-9]?$ || $ROUNDS -gt 30 ||
       (-z $list_profile && ! $W5_WRITE_RATE =~ ^[1-9][0-9]{0,6}$) || $W5_WRITE_RATE -gt 1000000 ||
       ! $W4_SAMPLES =~ ^[1-9][0-9]*$ || ($SMOKE == 0 && $W4_SAMPLES -lt 1000) ]] ||
    ((ROUNDS % 2 && !(SMOKE && ROUNDS == 1))); }; then
   echo 'error: ROUNDS must be even (2..30; 1 allowed for smoke), SMOKE=0|1 W5_WRITE_RATE=1..1000000 W4_SAMPLES>=1000 (>=1 for smoke)' >&2
   exit 2
 fi
-if [[ $HEADROOM == 0 ]]; then
+if ((!local_only)); then
   ETCD_BIN=$(command -v "${ETCD_BIN:-etcd}" || true)
   if [[ ! -x $ETCD_BIN || ! -f $ETCD_BIN ]]; then
     echo 'error: upstream etcd binary not found (set ETCD_BIN=/path/to/etcd)' >&2
@@ -138,9 +143,13 @@ scrape_summary() {
 
 printf 'started=%s\n' "$(date -u +%FT%TZ)" >"$RESULTS_DIR/status.txt"
 cp "$0" "$RESULTS_DIR/runner.sh"
-if [[ $PRESSURE == 0 && $HEADROOM == 0 ]]; then cp benchmarking/analyze_ab.py "$RESULTS_DIR/"; fi
+if ((!renewals)); then cp benchmarking/analyze_ab.py "$RESULTS_DIR/"; fi
 # Record the complete schedule before building or starting any cluster.
 plan() {
+  if ((PULSE)); then
+    printf '%s\n' pulse-v1 'A 1' 'B 1' 'D 1' 'C 1' 'C 2' 'D 2' 'B 2' 'A 2'
+    return
+  fi
   if [[ $HEADROOM == 1 ]]; then
     printf '%s\n' headroom-v1 'scheduler 32' 'scheduler 256' 'memory 256' 'memory 32' \
       'normal 32' 'normal 256' 'probe 256' 'probe 32' 'delay 32' 'delay 256' 'long 256'
@@ -173,7 +182,9 @@ if [[ $LIST_REPEAT != 0 || $PRESSURE == 1 ]]; then
   fi
 fi
 {
-  if [[ $HEADROOM == 1 ]]; then
+  if ((PULSE)); then
+    echo 'PULSE=1 offered=500/6500/500'
+  elif [[ $HEADROOM == 1 ]]; then
     echo 'HEADROOM=1 offered=6500'
   elif [[ $PRESSURE == 1 ]]; then
     echo "PRESSURE=1 ROUNDS=$ROUNDS rates=${pressure_rates[*]}"
@@ -187,6 +198,8 @@ fi
     echo "First backend: etcd xetcd xetcd etcd; server GOMAXPROCS by round: ${server_cpu[*]}"
   elif [[ $HEADROOM == 1 ]]; then
     echo 'Fixed calibration, concurrency and WAL intervention order.'
+  elif ((PULSE)); then
+    echo 'Two reversed concurrency blocks with fixed LIST arrival rates.'
   elif [[ $LIST_STUDY == 1 ]]; then
     echo 'Six blocks of two pairs; starting backend order reverses in even blocks.'
   else
@@ -212,7 +225,7 @@ fi
       if [[ -r $file ]]; then printf '%s: %s\n' "$file" "$(<"$file")"; fi
     done
   fi
-  if [[ $HEADROOM == 0 ]]; then "$ETCD_BIN" --version; fi
+  if ((!local_only)); then "$ETCD_BIN" --version; fi
 } >"$RESULTS_DIR/environment.txt" 2>&1
 
 for bin in x-etcd x-etcd-ab; do
@@ -227,6 +240,8 @@ if [[ $HEADROOM == 1 ]]; then
   "${build[@]}" >>"$RESULTS_DIR/build.log" 2>&1
   (cd "$ROOT/overlay" && shasum -a 256 ./*.go) >"$RESULTS_DIR/overlay.sha256"
   binaries=("$ROOT/probe" "$XETCD_BIN" "$AB_BIN")
+elif ((PULSE)); then
+  binaries=("$XETCD_BIN" "$AB_BIN")
 else
   binaries=("$ETCD_BIN" "$XETCD_BIN" "$AB_BIN")
 fi
@@ -310,6 +325,8 @@ PY
   client=("$AB_BIN" --label="$label" --endpoints="$endpoints")
   if [[ $HEADROOM == 1 ]]; then
     client+=(--headroom="$stage" --writers="$2")
+  elif ((PULSE)); then
+    client+=(--pulse="$1")
   elif [[ $PRESSURE == 1 ]]; then
     client+=(--pressure-rate="${pressure_rates[$2-1]}")
   elif [[ -n $list_profile ]]; then
@@ -334,7 +351,7 @@ PY
   read -r _ <&3
   cell=0
   while read -r backend r <&3; do
-    if [[ $HEADROOM == 1 ]]; then
+    if ((local_only)); then
       cell=$((cell + 1))
       run_cluster "$backend" "$r" "$((38000 + cell*500))"
       continue
@@ -353,6 +370,6 @@ PY
   done
 } 3<"$RESULTS_DIR/plan.txt"
 
-if [[ $PRESSURE == 0 && $HEADROOM == 0 ]]; then
+if ((!renewals)); then
   python3 -B benchmarking/analyze_ab.py "$RESULTS_DIR" | tee "$RESULTS_DIR/summary.txt"
 fi

@@ -165,13 +165,19 @@ func run() int {
 	pressure := flag.Int("pressure-rate", 0, "run only lease pressure at 1000, 3250, 6500 or 9000 arrivals/s")
 	flag.String("headroom", "", "fixed headroom stage: scheduler, memory, normal, probe, delay or long")
 	flag.String("writers", "", "headroom writers: 32 or 256")
+	flag.String("pulse", "", "fixed pulse cell: A, B, C or D")
 	flag.Parse()
 	explicit := make(map[string]string)
 	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = f.Value.String() })
 	_, headroomRequested := explicit["headroom"]
 	_, writersRequested := explicit["writers"]
-	if headroomRequested || writersRequested {
-		plan, eps, ok := headroomPlan(explicit, runtime.GOMAXPROCS(0))
+	_, pulseRequested := explicit["pulse"]
+	if headroomRequested || writersRequested || pulseRequested {
+		parse := headroomPlan
+		if pulseRequested {
+			parse = pulsePlan
+		}
+		plan, eps, ok := parse(explicit, runtime.GOMAXPROCS(0))
 		if !ok || flag.NArg() != 0 {
 			flag.Usage()
 			return 2

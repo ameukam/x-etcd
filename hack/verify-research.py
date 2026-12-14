@@ -341,7 +341,8 @@ def required_tests():
     check_list_pilot()
     check_lease_elections()
     for page in ('README.md', 'CONTRIBUTING.md', 'docs/architecture.md',
-                 'docs/model/README.md', 'docs/model/Election.md', 'docs/model/Replay.md', 'docs/headroom.md'):
+                 'docs/model/README.md', 'docs/model/Election.md', 'docs/model/Replay.md', 'docs/headroom.md',
+                 'docs/pulse.md'):
         rows(ROOT / page)
     journal = rows(ROOT / 'docs/journal.md')
     claims = [row[0].strip('*') for row in journal if row[0].startswith('**I')]
@@ -358,7 +359,7 @@ def required_tests():
             require(re.fullmatch(r'`Test\w+`', name), f'{row[0]}: invalid probe {name}')
             evidence[row[0]]['tests'].append(name.strip('`'))
             tests.add((row[1], name.strip('`')))
-    require(evidence.keys() == INVARIANTS | {f'C{i}' for i in range(1, 10)} | {'M4', 'M5', 'M6', 'M7', 'M8'},
+    require(evidence.keys() == INVARIANTS | {f'C{i}' for i in range(1, 10)} | {f'M{i}' for i in range(4, 10)},
             'incomplete research evidence matrix')
     print(f'Checked I1–I8, 36 historical rows and {len(tests)} required test names.', flush=True)
     return tests, check_registry(evidence)

@@ -23,10 +23,31 @@ from tempfile import TemporaryDirectory
 from analyze_ab import analyze, check_list, check_workload, paired_ratios, read_plan
 from pressure import keeps_up
 from headroom import BASE, CHANGES, EXTRA, LEADER, SAVE, deltas, leader_row
+from pulse import bins, recovery, stalls, stats
 
 
 STUDY_ENV = ('ROUNDS=12 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0\n'
              'GOMAXPROCS=4 GOMEMLIMIT=default\n')
+
+
+class Pulse(unittest.TestCase):
+    def test_arrival_bins_include_delayed_responses_and_censor_only_failures(self):
+        # The first response arrives in the next second. The last can finish during drain.
+        self.assertEqual(list(bins([1_050_000, 0, -1, 200_000], [2, 2], 2_000_000)),
+                         [(1, 1, 0, 1_050_000, 1_050_000), (1, 0, 1, 200_000, 200_000)])
+        self.assertEqual(stats([0, -1] + list(range(1, 101))), (100, 1, 1, 99, 100))
+        self.assertEqual(stats([-1, 0]), (0, 1, 1, None, None))
+        for bad in ([1], [1, -2], [1, 500_001], [1, True]):
+            with self.assertRaises(ValueError):
+                list(bins(bad, [2], 1_000_000))
+
+    def test_stalls_and_two_clean_seconds_require_both_paths(self):
+        ok, gap, error = stats([43]), stats([0]), stats([-1])
+        seq = [(ok, ok), (gap, ok), (gap, ok), (ok, error), (ok, ok)]
+        self.assertEqual(stalls(seq), (1, '1 (1)', 2))
+        self.assertEqual(recovery(seq), 'not observed')
+        self.assertEqual(recovery(seq + [(ok, ok)]), 4)
+        self.assertEqual(recovery([(ok, stats([]))] * 2), 0)
 
 
 class Headroom(unittest.TestCase):
@@ -61,9 +82,10 @@ class Headroom(unittest.TestCase):
 
     def test_reject_confounded_treatments(self):
         runner = Path(__file__).with_name('run_ab_etcd.sh')
-        for key in ('SMOKE', 'PRESSURE', 'LIST_STUDY', 'LIST_REPEAT', 'W5_WRITE_RATE', 'ROUNDS', 'GOMAXPROCS'):
-            result = subprocess.run(['bash', str(runner)], env={'HEADROOM': '1', key: '1'}, capture_output=True)
-            self.assertEqual(result.returncode, 2, key)
+        for profile, conflict in (('HEADROOM', 'PULSE'), ('PULSE', 'HEADROOM')):
+            for key in (conflict, 'SMOKE', 'PRESSURE', 'LIST_STUDY', 'LIST_REPEAT', 'W5_WRITE_RATE', 'ROUNDS', 'GOMAXPROCS'):
+                result = subprocess.run(['bash', str(runner)], env={profile: '1', key: '1'}, capture_output=True)
+                self.assertEqual(result.returncode, 2, f'{profile}, {key}')
 
 
 class RenewalPressure(unittest.TestCase):

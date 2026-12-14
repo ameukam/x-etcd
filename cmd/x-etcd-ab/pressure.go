@@ -130,6 +130,20 @@ func runPressure(label, leader, follower string, endpoints []string, plan mixedP
 	if err := checkPressureSeed(seeded, rows, revs); err != nil {
 		return err
 	}
+	config := map[string]any{
+		"gomaxprocs": runtime.GOMAXPROCS(0), "initial_keys": initial.Count, "seeded_keys": seeded.Count,
+		"seed_batch": pressureBatch, "dataset_sha256": fmt.Sprintf("%x", digest.Sum(nil)),
+		"lease_keys": pressureLeases, "lease_value_bytes": len(value),
+		"list_keys": pressurePods, "pod_value_bytes": len(rows[pressureLeases].value),
+		"write_connections": len(conns),
+	}
+	out := map[string]any{
+		"label": label, "leader": leader, "follower": follower, "endpoints": endpoints, "config": config,
+	}
+	if plan.stage == "pulse" {
+		config["profile"], config["writers"], config["list_rate"] = "pulse-v1", plan.writers, plan.listRate
+		return runPulse(leader, endpoints, conns, rows[:pressureLeases], revs[:pressureLeases], plan, out)
+	}
 	profile := "lease-pressure-v1"
 	var metrics *telemetry
 	if plan.stage != "" {
@@ -143,19 +157,10 @@ func runPressure(label, leader, follower string, endpoints []string, plan mixedP
 		return err
 	}
 	// Missed arrivals are evidence, not a reason to truncate the schedule.
-	out := map[string]any{
-		"label": label, "leader": leader, "follower": follower, "endpoints": endpoints,
-		"valid": w.valid() && l.valid(), "workloads": []WorkloadResult{w, l},
-		"config": map[string]any{
-			"profile": profile, "percentile": "nearest_rank", "sample_order": "ascending",
-			"gomaxprocs": runtime.GOMAXPROCS(0), "initial_keys": initial.Count, "seeded_keys": seeded.Count,
-			"seed_batch": pressureBatch, "dataset_sha256": fmt.Sprintf("%x", digest.Sum(nil)),
-			"lease_keys": pressureLeases, "lease_value_bytes": len(value),
-			"list_keys": pressurePods, "pod_value_bytes": len(rows[pressureLeases].value),
-			"w5_write_rate": plan.rate, "w5_window_sec": plan.window.Seconds(),
-			"w5_write_workers": plan.writers, "w5_list_workers": listWorkers, "write_connections": len(conns),
-		},
-	}
+	out["valid"], out["workloads"] = w.valid() && l.valid(), []WorkloadResult{w, l}
+	config["profile"], config["percentile"], config["sample_order"] = profile, "nearest_rank", "ascending"
+	config["w5_write_rate"], config["w5_window_sec"] = plan.rate, plan.window.Seconds()
+	config["w5_write_workers"], config["w5_list_workers"] = plan.writers, listWorkers
 	if plan.stage != "" {
 		out["stage"] = plan.stage
 	}
