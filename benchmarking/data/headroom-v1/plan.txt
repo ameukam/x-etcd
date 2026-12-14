@@ -1,0 +1,12 @@
+headroom-v1
+scheduler 32
+scheduler 256
+memory 256
+memory 32
+normal 32
+normal 256
+probe 256
+probe 32
+delay 32
+delay 256
+long 256

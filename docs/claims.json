@@ -21,7 +21,15 @@
       "contrast": [],
       "protocol": "docs/list-paired.md",
       "challenge": "docs/robustness.md",
-      "data": ["list-pilot-v1", "list-paired-v1", "list-repeat-v1-s1", "list-repeat-v1-s2", "lease-pressure-v1"],
+      "data": ["list-pilot-v1", "list-paired-v1", "list-repeat-v1-s1", "list-repeat-v1-s2", "lease-pressure-v1", "headroom-v1"],
+      "headroom": {
+        "protocol": "docs/headroom.md",
+        "registered": "83a60868162ad0f7a5749ba3542237d9e0dc9a12",
+        "source": "4d290a30d37928cc1d7936aaa81926afb082a62f",
+        "capture": "benchmarking/data/headroom-v1",
+        "manifest_sha256": "24f4e1aea1f866cea0085e14183e521b135d039176380472d0af6b65f444924d",
+        "replay": "python3 -B benchmarking/headroom.py benchmarking/data/headroom-v1"
+      },
       "pressure": {
         "protocol": "docs/pressure.md",
         "source": "41d44ccf44b8f6917c991378388786f9c621b403",

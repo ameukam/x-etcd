@@ -1,0 +1,12 @@
+HEADROOM=1 offered=6500
+GOMAXPROCS=4 GOMEMLIMIT=default
+Darwin 25.6.0 arm64
+go version go1.27.5 darwin/arm64
+hw.ncpu: 10
+hw.memsize: 25769803776
+vcs.revision=4d290a30d37928cc1d7936aaa81926afb082a62f
+vcs.modified=false
+vcs.revision=4d290a30d37928cc1d7936aaa81926afb082a62f
+vcs.modified=false
+vcs.revision=4d290a30d37928cc1d7936aaa81926afb082a62f
+vcs.modified=false

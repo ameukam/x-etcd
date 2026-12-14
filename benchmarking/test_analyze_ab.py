@@ -22,7 +22,7 @@ from tempfile import TemporaryDirectory
 
 from analyze_ab import analyze, check_list, check_workload, paired_ratios, read_plan
 from pressure import keeps_up
-from headroom import BASE, CHANGES, EXTRA, LEADER, SAVE, deltas
+from headroom import BASE, CHANGES, EXTRA, LEADER, SAVE, deltas, leader_row
 
 
 STUDY_ENV = ('ROUNDS=12 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0\n'
@@ -30,6 +30,20 @@ STUDY_ENV = ('ROUNDS=12 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0\n'
 
 
 class Headroom(unittest.TestCase):
+    def test_reject_dropped_batch_and_overlapping_clock_charges(self):
+        path = Path(__file__).parent / 'data/headroom-v1/probe-32.json'
+        cell = json.loads(path.read_text())
+        leader = cell['endpoints'].index(cell['leader'])
+        w = cell['workloads'][0]
+        counters = cell['after'][leader]
+        counters['headroom_operations'] -= 1
+        with self.assertRaisesRegex(ValueError, 'drained RPCs'):
+            leader_row(cell, w)
+        counters['headroom_operations'] += 1
+        counters['headroom_publish_ns'] += counters['headroom_apply_ns']
+        with self.assertRaisesRegex(ValueError, 'nested clocks'):
+            leader_row(cell, w)
+
     def test_require_injected_delay_on_every_voter(self):
         before = dict.fromkeys(BASE | EXTRA, 0)
         after = before | {'headroom_sync_calls': 20, 'headroom_delay_ns': 80_000_000}

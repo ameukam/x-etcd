@@ -32,4 +32,69 @@ The [overlay generator](../benchmarking/probes/main.go) requires unique insertio
 * Acquisition time measures elapsed time across the writer mutex, the first exclusive index lock, and the publication reacquisition separately. It includes the uncontended acquisition and timer costs. It is not reader wait, a CPU measurement or total lock hold time.
 * Metrics are read sequentially, not atomically across voters. Analyze deltas on the leader and retain follower observations. Ratio of accumulated duration to client elapsed time describes relative activity, not the fraction of a request's critical path.
 
+## Observation and decision
+
+**The replicated workload was sensitive to writer concurrency. The WAL intervention did not meet the prespecified effect threshold.** Both widths dispatched every slot without RPCs and completed every CAS on a single memory server. In the normal replicated build, increasing the number of writers cut missed slots from 51,754 to 273. Both still failed the zero-miss rule. This is not a measured server ceiling.
+
+The short 256-writer diagnostic run passed. Its normal-build counterpart and the longer diagnostic run did not. The 30-second check completed 194,688 of 195,000 scheduled writes. The other 312 were never sent; none of the issued calls returned an error. A rate above 99% does not rescue a failed slot criterion. The sorted samples cannot locate the misses in time or distinguish isolated delays from a stall.
+
+### Reconstruction
+
+Acquired once from clean revision `4d290a30d37928cc1d7936aaa81926afb082a62f` on Darwin 25.6.0 arm64, ten logical CPUs, 24 GiB, Go 1.27.5. The [capture](../benchmarking/data/headroom-v1) includes all eleven unmodified JSON records, member summaries, acquisition order, plan, status, selected environment fields, binary digests by basename and the four overlaid source digests. The [public manifest](../benchmarking/data/headroom-v1/sha256) SHA-256 is `24f4e1aea1f866cea0085e14183e521b135d039176380472d0af6b65f444924d`. The private launcher manifest SHA-256 was `c9929b98c5e0c00a44d04ddca46a31914019bf16493e029af577d181afc40059`; it includes logs and private paths not distributed here. Neither digest authenticates who performed the work.
+
+```sh
+(cd benchmarking/data/headroom-v1 && shasum -a 256 -c sha256)
+python3 -B benchmarking/headroom.py benchmarking/data/headroom-v1
+```
+
+The [analyzer](../benchmarking/headroom.py) verifies the order, workload, sorted samples, denominators, leadership and counter deltas. The gate compares its output with the tables below. All latency percentiles describe **successful calls only**. CAS starts at the scheduled slot; LIST starts at dispatch. `Save %` is accumulated synchronous `Save` time divided by the drain-inclusive client interval. Time columns in the leader table are means per call or batch. Dashes mean no probe, not zero. Neither throughput ratios nor graph sizes are confidence intervals.
+
+| Writers | Slots | Dispatched | Missed | Max start lag (ms) | All dispatched |
+|---|---:|---:|---:|---:|---:|
+| 32 | 65000 | 65000 | 0 | 1.801 | yes |
+| 256 | 65000 | 65000 | 0 | 0.630 | yes |
+
+| RPC cell | Slots | Missed | CAS | LIST | Errors CAS/LIST | Elapsed (s) | CAS/s | CAS p99 (ms) | LIST p99 (ms) | Pass |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| memory-256 | 65000 | 0 | 65000 | 31312 | 0/0 | 10.000 | 6499.68 | 2.107 | 1.098 | yes |
+| memory-32 | 65000 | 0 | 65000 | 32028 | 0/0 | 10.000 | 6499.76 | 2.028 | 1.085 | yes |
+| normal-32 | 65000 | 51754 | 13246 | 464 | 0/0 | 10.011 | 1323.13 | 43.917 | 65.994 | no |
+| normal-256 | 65000 | 273 | 64727 | 426 | 0/0 | 10.020 | 6460.04 | 70.303 | 80.146 | no |
+| probe-256 | 65000 | 0 | 65000 | 761 | 0/0 | 10.015 | 6490.30 | 40.183 | 57.002 | yes |
+| probe-32 | 65000 | 52302 | 12698 | 488 | 0/0 | 10.013 | 1268.10 | 45.264 | 65.046 | no |
+| delay-32 | 65000 | 52485 | 12515 | 423 | 0/0 | 10.021 | 1248.92 | 42.415 | 70.573 | no |
+| delay-256 | 65000 | 19 | 64981 | 465 | 0/0 | 10.017 | 6487.17 | 52.463 | 69.953 | no |
+| long-256 | 195000 | 312 | 194688 | 1474 | 0/0 | 30.006 | 6488.40 | 61.927 | 74.809 | no |
+
+| Leader | Saves | Save ms | Save % | Failed proposals | Sync ms | Delay ms | Req/prop | Ops/apply | Apply µs | Writer µs | Index µs stage/publish |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| normal-32 | 1191 | 8.085 | 96.2 | 0 | — | — | — | — | — | — | — |
+| normal-256 | 1156 | 8.515 | 98.2 | 0 | — | — | — | — | — | — | — |
+| probe-256 | 2231 | 4.440 | 98.9 | 0 | 4.417 | 0.000 | 28.84 | 31.18 | 137.51 | 0.06 | 5.61/6.54 |
+| probe-32 | 1120 | 8.471 | 94.8 | 0 | 8.444 | 0.000 | 11.33 | 11.80 | 156.29 | 0.15 | 8.16/12.16 |
+| delay-32 | 1083 | 8.945 | 96.7 | 0 | 4.606 | 4.310 | 11.56 | 11.71 | 113.44 | 0.19 | 4.20/3.72 |
+| delay-256 | 1605 | 6.218 | 99.6 | 0 | 2.146 | 4.031 | 40.41 | 40.66 | 105.19 | 0.04 | 0.73/1.81 |
+| long-256 | 4290 | 6.932 | 99.1 | 0 | 6.895 | 0.000 | 45.21 | 48.75 | 208.26 | 0.07 | 8.17/4.72 |
+
+| 256 minus 32 | Δ misses | Δ CAS/s |
+|---|---:|---:|
+| memory | 0 | -0.08 |
+| normal | -51481 | +5136.91 |
+| probe | -52302 | +5222.20 |
+| delay | -52466 | +5238.25 |
+
+| Writers | Probe vs normal | Material | Delay vs probe | Drop ≥10% |
+|---|---:|---:|---:|---:|
+| 32 | -4.16% | no | -1.51% | no |
+| 256 | +0.47% | no | -0.05% | no |
+
+### Interpretation and limits
+
+* **Dispatch:** the arrival loop and loopback RPC path each demonstrated the target in isolation from replication. The memory treatment also changes durability, backend and response time. Neither control removes possible client/host interference during the replicated experiments.
+* **WAL:** every delay voter recorded an average injected interval between 4.03 and 4.32 ms per sync. Neither width met the prespecified throughput-drop threshold. Actual sync time was lower in the delayed runs; the 256-writer proposal batches were larger as well. The high `Save %` is consistent with busy persistence but does not identify a sole cause. Offered rate also caps the response at high concurrency. The null result is not evidence that sync can be removed or weakened.
+* **Apply:** the long run recorded 3,994 apply batches, 832 ms in apply and about 52 ms total acquiring the three locks. These aggregate waits do not explain seconds of serial blocking in that voter. They cannot exclude individual long stalls, unmeasured reader contention or pressure elsewhere.
+* **Observer:** the rate shift stayed below the materiality threshold, but the normal and diagnostic 256-writer runs differed in tail latency, number of LISTs and pass/fail outcome. They cannot be treated as interchangeable. One series with fixed order cannot separate instrumentation, host drift, batching and backend effects.
+
+Do not claim 65,000-node readiness. A further local study should counterbalance repetitions, measure slot occupancy and stalls over time, and control the service rate of the LIST stream before considering a storage change. Preserve all durability and replay controls.
+
 An OpenAI coding assistant designed the protocol and diagnostics and assisted with execution and interpretation. Independent human reproduction and scientific review remain outstanding.
