@@ -34,6 +34,8 @@ The [trace experiment](docs/model/Replay.md) checks observed Raft actions and re
 
 The [blocked LIST comparison](docs/list-paired.md) reports paired tail latency, completion rate and memory tradeoffs on fresh three-member loopback clusters. The [crossover](docs/robustness.md) changes server parallelism and exchanges trial order. [Replay both sessions](docs/robustness.md#offline-artifact-check) without starting a server.
 
+The [restart and pressure protocol](docs/pressure.md) separates Kubernetes storage compatibility, process recovery and the 6,500 writes/s hypothesis.
+
 - **[Research & Engineering Journal (`docs/journal.md`)](docs/journal.md)**: Proposed crash-durability invariants (`I1`–`I8`), chronological engineering log, historical 3-node HA Raft A/B results vs upstream `etcd v3.7.4`, verification matrix, threats to validity, and open research questions.
 - **[Architecture Overview (`docs/architecture.md`)](docs/architecture.md)**: Subsystem summary and repository layout.
 - **[Isolated LIST pilot](docs/research.md#fixed-isolated-list-pilot-list-pilot-v1)**: a fixed dataset and one seed transaction per cluster, with raw sample replay and both backend orders.

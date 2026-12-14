@@ -1,0 +1,21 @@
+# Restart histories and renewal pressure
+
+## Protocol fixed before collection
+
+Local preregistration, not a public timestamp. Extend [Q1–Q3](research.md#questions-and-evidence) with three separate experiments. No changes to the store or selection based on observed performance. Record the acquisition revision before interpreting data. Run offline on loopback, with the [existing adjusted upstream v3.7.3 build](list-paired.md#repeat-locally), not an official release binary. No shared data directories across treatments. Keep unsuccessful attempts and invalid runs separate from results.
+
+### Compatibility (Q2)
+
+Exercise the five `RunTestGuaranteedUpdate*` cases already selected by the [nested module](../tools/k8s-conformance/cas_test.go) on both candidate and comparator through the real Kubernetes v0.37.0 storage adapter. Include an independent check with the upstream v3.7.3 client of a conflicting modification-revision transaction, failure-branch read, and a read at a historical revision after an update. Use fresh single-member servers. Report each case on each implementation; a missing case or skip is not a pass. Comparator failure invalidates the corresponding comparison; a candidate-only mismatch refutes agreement. This is a contract subset, not kube-apiserver conformance.
+
+### Restart history (Q1, Q2)
+
+Use seeds 17, 41 and 97 in that order. Each trial has two competing writers, a reader, a process kill after an acknowledged mutation, a reopen on the same local storage and a final read. Randomize operation choices or cut position, not the set of reported seeds. Record invocation and return order. Check for a serial witness respecting real-time precedence, compared modification revisions, returned values and header revisions with the [transaction history checker](../server/raft_txn_history_test.go). A write with unknown outcome may be absent or linearize after the error. Acknowledged writes are mandatory. Reject an inconsistent recovery observation in each history as a sensitivity control. Any lost acknowledgement, impossible history or accepted negative control fails the sample. This is a process crash, not loss of the filesystem page cache or a proof over all schedules.
+
+### Mixed load (Q3)
+
+One ascending sweep on the same Darwin arm64 host as the LIST comparison, no other planned benchmark concurrently. Eight fresh three-voter clusters, one per cell. Set GOMAXPROCS to 4 per process. For rates 1,000, 3,250, 6,500 and 9,000 per second respectively start upstream, candidate, upstream, candidate first. For each rate run both servers sequentially. Start from the elected leader. Use 32 scheduled writers rotating over 1,024 seeded, disjointly assigned surrogate Lease keys with modification-revision CAS. Run two continuous prefix LIST clients against 128 synthetic Pod values of about 2 KiB each. Offer arrivals for 10 seconds per cell, independent of responses. No warmup subtraction. Count arrivals too late for their worker slot as misses, not a later burst. Drain outstanding calls. Preserve all summaries, including overload. On acquisition or setup failure stop, report the partial run and do not replace cells.
+
+Primary decision: a cell **keeps up** only with zero missed slots, zero errors on either path, a nonempty LIST stream, every offered CAS successful and drain-inclusive completions/s at least 99% of offered rate. Report every cell, highest passing rate and first failure per implementation, including holes; do not interpolate or infer saturation beyond the grid. Report successful CAS p99 from scheduled arrival and successful LIST p99 from dispatch, both nearest rank. Do not rank equal-load latency when either cell fails. Report loss as counts with the full scheduled denominator. Check telemetry, durations, binary identity, plan, order and arithmetic before interpretation. One pair per rate cannot isolate order, warm-cache or load-generator effects.
+
+At one renewal per ten seconds, 65,000 nodes imply an average 6,500 renewals/s. This only tests the aggregate rate: no kubelet, API server, 65,000 distinct records, random jitter, webhook load or inter-zone traffic. A miss can originate in the client or host. A short continuous window cannot establish long-term stability, a production bound or an advantage across hosts.
