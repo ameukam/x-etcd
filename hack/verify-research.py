@@ -237,6 +237,8 @@ def check_registry(claims):
     linked, profiles, datasets = set(), set(), set()
     require(registry['questions']['Q3']['protocol'] == 'docs/list-paired.md', 'missing LIST protocol')
     check_list_study(registry['questions']['Q3'])
+    require(registry['questions']['Q3']['challenge'] == 'docs/robustness.md', 'missing crossover protocol')
+    rows(ROOT / registry['questions']['Q3']['challenge'])
     for name, question in registry['questions'].items():
         require(question['limit'] and question['evidence'], f'{name}: missing evidence or limit')
         require(name == 'Q3' or (question['models'] and question['contrast']), f'{name}: missing comparison')

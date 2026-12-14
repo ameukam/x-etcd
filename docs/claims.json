@@ -18,6 +18,7 @@
       "models": [],
       "contrast": [],
       "protocol": "docs/list-paired.md",
+      "challenge": "docs/robustness.md",
       "data": ["list-pilot-v1", "list-paired-v1"],
       "study": {
         "source": "e738f946216f7918ec385372a8c3a2f1eac7ad62",

@@ -7,28 +7,36 @@ umask 077
 
 LIST_PILOT=${LIST_PILOT-0}
 LIST_STUDY=${LIST_STUDY-0}
+LIST_REPEAT=${LIST_REPEAT-0}
 SMOKE=${SMOKE-0}
-if [[ ! $LIST_PILOT =~ ^[01]$ || ! $LIST_STUDY =~ ^[01]$ || ! $SMOKE =~ ^[01]$ ]] ||
-   ((LIST_PILOT + LIST_STUDY + SMOKE > 1)); then
-  echo 'error: LIST_PILOT, LIST_STUDY and SMOKE must be 0 or 1 and are mutually exclusive' >&2
+if [[ ! $LIST_PILOT =~ ^[01]$ || ! $LIST_STUDY =~ ^[01]$ || ! $SMOKE =~ ^[01]$ || ! $LIST_REPEAT =~ ^[012]$ ]] ||
+   ((LIST_PILOT + LIST_STUDY + SMOKE + (LIST_REPEAT != 0) > 1)); then
+  echo 'error: LIST_PILOT=0|1, LIST_STUDY=0|1, LIST_REPEAT=0|1|2 and SMOKE=0|1 are mutually exclusive' >&2
   exit 2
 fi
 list_profile=''
-if [[ $LIST_PILOT == 1 || $LIST_STUDY == 1 ]]; then
+if [[ $LIST_PILOT == 1 || $LIST_STUDY == 1 || $LIST_REPEAT != 0 ]]; then
   if [[ -n ${ROUNDS+x} || -n ${W4_SAMPLES+x} || -n ${W5_WRITE_RATE+x} ]]; then
     echo 'error: fixed LIST profiles do not allow workload overrides' >&2
     exit 2
   fi
-  if [[ $LIST_STUDY == 1 ]]; then
-    if [[ ${GOMAXPROCS-4} != 4 ]]; then
-      echo 'error: LIST_STUDY=1 requires GOMAXPROCS=4' >&2
+  if [[ ($LIST_STUDY == 1 || $LIST_REPEAT != 0) && ${GOMAXPROCS-4} != 4 ]]; then
+    echo 'error: LIST_STUDY and LIST_REPEAT require GOMAXPROCS=4' >&2
+    exit 2
+  fi
+  ROUNDS=4
+  if [[ $LIST_REPEAT != 0 ]]; then
+    if [[ -n ${GOMEMLIMIT:-} ]]; then
+      echo 'error: LIST_REPEAT requires the default GOMEMLIMIT' >&2
       exit 2
     fi
+    list_profile="list-repeat-v1-s$LIST_REPEAT"
+    if [[ $LIST_REPEAT == 1 ]]; then server_cpu=(4 4 1 1); else server_cpu=(1 1 4 4); fi
+  elif [[ $LIST_STUDY == 1 ]]; then
     list_profile=list-paired-v1
     ROUNDS=12
   else
     list_profile=list-pilot-v1
-    ROUNDS=4
   fi
   export GOMAXPROCS=4
   W4_SAMPLES=1000
@@ -125,18 +133,30 @@ cp benchmarking/analyze_ab.py "$RESULTS_DIR/"
     printf '%s %s %s %s\n' "$ROUNDS" "$SMOKE" "$W4_SAMPLES" "$W5_WRITE_RATE"
   fi
   for ((r=1; r<=ROUNDS; r++)); do
-    # In the study, reverse the two starting backends in every even block.
-    if ((r % 2 != LIST_STUDY * ((r - 1) / 2 % 2))); then
+    # Paired and repeat profiles reverse the starting backends in even blocks.
+    if ((r % 2 != (LIST_STUDY || LIST_REPEAT) * ((r - 1) / 2 % 2))); then
       printf 'etcd %d\nxetcd %d\n' "$r" "$r"
     else
       printf 'xetcd %d\netcd %d\n' "$r" "$r"
     fi
   done
 } >"$RESULTS_DIR/plan.txt"
+if [[ $LIST_REPEAT != 0 ]]; then
+  # Pin before even invoking the comparator for --version.
+  digest=$(shasum -a 256 <"$ETCD_BIN")
+  etcd_sha256=${digest%% *}
+  if [[ $etcd_sha256 != 2b7b9b8377f6983657311216dce89dfa1d58e530c647060c3b28ec986a44d08e ]]; then
+    echo "error: comparator differs from LIST pilot: $etcd_sha256" | tee -a "$RESULTS_DIR/status.txt" >&2
+    exit 2
+  fi
+fi
 {
   printf 'ROUNDS=%s SMOKE=%s W4_SAMPLES=%s W5_WRITE_RATE=%s\n' "$ROUNDS" "$SMOKE" "$W4_SAMPLES" "$W5_WRITE_RATE"
   printf 'GOMAXPROCS=%s GOMEMLIMIT=%s\n' "${GOMAXPROCS:-default}" "${GOMEMLIMIT:-default}"
-  if [[ $LIST_STUDY == 1 ]]; then
+  if [[ $LIST_REPEAT != 0 ]]; then
+    echo "etcd_sha256=$etcd_sha256"
+    echo "First backend: etcd xetcd xetcd etcd; server GOMAXPROCS by round: ${server_cpu[*]}"
+  elif [[ $LIST_STUDY == 1 ]]; then
     echo 'Six blocks of two pairs; starting backend order reverses in even blocks.'
   else
     echo 'Alternating backend order; fixed workload order.'
@@ -212,9 +232,15 @@ PY
     fi
     server+=(--heartbeat-interval=100 --election-timeout=1000 --quota-backend-bytes=8589934592)
     metrics[i]="http://127.0.0.1:$mp/metrics"
+    if [[ $LIST_REPEAT != 0 ]]; then
+      server=(env "GOMAXPROCS=${server_cpu[$2-1]}" "${server[@]}")
+    fi
     record_command "${server[@]}"
     "${server[@]}" >"$RESULTS_DIR/$label-n$i.log" 2>&1 &
     PIDS+=($!)
+    if [[ $LIST_REPEAT != 0 ]]; then
+      printf '%s %s\n' "$label-n$i" "${server[1]#GOMAXPROCS=}" >>"$RESULTS_DIR/server-cpu.txt"
+    fi
   done
   client=("$AB_BIN" --label="$label" --endpoints="$endpoints")
   if [[ -n $list_profile ]]; then
@@ -238,10 +264,11 @@ PY
 {
   read -r _ <&3
   while read -r backend r <&3; do
-    if [[ $LIST_STUDY == 1 ]]; then
+    if [[ $LIST_STUDY == 1 || $LIST_REPEAT != 0 ]]; then
       # Separate 500-port slots per backend; node offsets range from 179 to 381.
       base=10000
-      if [[ $backend == xetcd ]]; then base=10500; fi
+      if [[ $LIST_REPEAT != 0 ]]; then base=$((22000 + 4000*(LIST_REPEAT-1))); fi
+      if [[ $backend == xetcd ]]; then base=$((base + 500)); fi
     elif [[ $backend == etcd ]]; then
       base=30000
     else

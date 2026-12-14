@@ -24,6 +24,8 @@ from statistics import median
 BACKENDS = ('etcd', 'xetcd')
 STUDY_ROUNDS = 12
 STUDY_ETCD_FIRST = (1, 4, 5, 8, 9, 12)
+REPEAT_CPUS = {1: (4, 1), 2: (1, 4)}  # server GOMAXPROCS per two-pair block
+PILOT_ETCD = '2b7b9b8377f6983657311216dce89dfa1d58e530c647060c3b28ec986a44d08e'
 STUDY_DATASET = 'a9c8379b95f8df60914020688d9b317083b8137619965d388355b9828a6e1ef2'
 PHASES = ('W1', 'W2', 'W3a', 'W3b', 'W4', 'W5a', 'W5b', 'W6a', 'W6b')
 
@@ -36,7 +38,16 @@ def require(ok, message):
 def read_plan(root):
     header, *plan = (root / 'plan.txt').read_text().splitlines()
     study = header == 'list-paired-v1'
-    if study:
+    session = {'list-repeat-v1-s1': 1, 'list-repeat-v1-s2': 2}.get(header)
+    if session:
+        rounds, smoke, samples, rate = 4, 0, 1000, None
+        env = (root / 'environment.txt').read_text().splitlines()
+        settings = ('ROUNDS=', 'SMOKE=', 'W4_SAMPLES=', 'W5_WRITE_RATE=', 'GOMAXPROCS=', 'GOMEMLIMIT=',
+                    'etcd_sha256=')
+        require([line for line in env if line.startswith(settings)] ==
+                ['ROUNDS=4 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0', 'GOMAXPROCS=4 GOMEMLIMIT=default',
+                 f'etcd_sha256={PILOT_ETCD}'], 'incorrect repeat LIST environment or comparator')
+    elif study:
         rounds, smoke, samples, rate = STUDY_ROUNDS, 0, 1000, None
         env = (root / 'environment.txt').read_text().splitlines()
         require([line for line in env if line.startswith('ROUNDS=')] ==
@@ -51,19 +62,25 @@ def read_plan(root):
         require(1 <= rounds <= 30 and smoke in (0, 1) and 1 <= rate <= 1_000_000 and
                 samples >= (1 if smoke else 1000), 'invalid workload parameters')
     require(rounds % 2 == 0 or (smoke and rounds == 1), 'unbalanced round count')
-    etcd_first = STUDY_ETCD_FIRST if study else range(1, rounds + 1, 2)
+    etcd_first = STUDY_ETCD_FIRST if study or session else range(1, rounds + 1, 2)
     expected = [(backend, r) for r in range(1, rounds + 1)
                 for backend in (BACKENDS if r in etcd_first else BACKENDS[::-1])]
     require(plan == [f'{b} {r}' for b, r in expected], 'schedule differs from prescribed backend order')
     observed = [line.split()[1:] for line in (root / 'order.txt').read_text().splitlines()]
     require(observed == [[f'{b}-r{r}'] for b, r in expected], 'actual order differs from plan')
-    return rounds, bool(smoke), samples, rate
+    if session:
+        cpus = REPEAT_CPUS[session]
+        launches = [f'{b}-r{r}-n{n} {cpus[(r - 1) // 2]}' for b, r in expected for n in (1, 2, 3)]
+        require((root / 'server-cpu.txt').read_text().splitlines() == launches,
+                'server CPU settings or member launch order differ from repeat plan')
+    return rounds, bool(smoke), samples, rate, session
 
 
 def check_list(w, count):
-    samples = w['samples_ms']
-    require(len(samples) == w['ops'] == count, 'missing idle LIST observations')
-    require(all(math.isfinite(x) and x > 0 for x in samples), 'invalid idle LIST sample')
+    samples = w.get('samples_ms')
+    require(isinstance(samples, list) and len(samples) == w['ops'] == count, 'missing idle LIST observations')
+    require(all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in samples),
+            'invalid idle LIST sample')
     ordered = sorted(samples)
     for p in (50, 95, 99):
         require(w[f'p{p}_ms'] == ordered[(count * p - 1) // 100], f'inconsistent idle LIST p{p}')
@@ -72,7 +89,8 @@ def check_list(w, count):
 def check_workload(phase, w, config):
     require(w['errors'] == w['overload'] == 0 and type(w['ops']) is int and w['ops'] > 0,
             'no completions, errors or overload')
-    require(all(math.isfinite(w[k]) and w[k] > 0 for k in ('sec', 'ops_sec', 'p50_ms', 'p95_ms', 'p99_ms'))
+    require(all(type(w[k]) in (int, float) and math.isfinite(w[k]) and w[k] > 0
+                for k in ('sec', 'ops_sec', 'p50_ms', 'p95_ms', 'p99_ms'))
             and w['p50_ms'] <= w['p95_ms'] <= w['p99_ms'], 'invalid duration or quantiles')
     require(math.isclose(w['ops_sec'], w['ops'] / w['sec'], rel_tol=1e-12), 'inconsistent rate')
     if not phase.startswith('W6'):
@@ -101,10 +119,25 @@ def paired_ratios(upstream, candidate):
     return [x / a for a, x in zip(upstream, candidate, strict=True)]
 
 
-def study_blocks(runs, metric):
+def list_blocks(runs, metric):
     ratios = paired_ratios(*([row[0][metric] for row in runs[b]] for b in BACKENDS))
-    blocks = [math.sqrt(ratios[i] * ratios[i + 1]) for i in range(0, STUDY_ROUNDS, 2)]
+    blocks = [math.sqrt(ratios[i] * ratios[i + 1]) for i in range(0, len(ratios), 2)]
     require(all(math.isfinite(x) and x > 0 for x in blocks), f'invalid {metric} block ratio')
+    return ratios, blocks
+
+
+def report_repeat(runs, session):
+    metrics = {m: list_blocks(runs, m) for m in ('p50_ms', 'p95_ms', 'p99_ms', 'ops_sec')}
+    for i, cpu in enumerate(REPEAT_CPUS[session]):
+        first = ['etcd' if r in STUDY_ETCD_FIRST else 'xetcd' for r in (2 * i + 1, 2 * i + 2)]
+        result = dict(session=session, server_procs=cpu, first=first,
+                      ratios={m: pairs[2 * i:2 * i + 2] for m, (pairs, _) in metrics.items()},
+                      blocks={m: blocks[i] for m, (_, blocks) in metrics.items()})
+        print('REPEAT', json.dumps(result, separators=(',', ':'), allow_nan=False))
+
+
+def study_blocks(runs, metric):
+    ratios, blocks = list_blocks(runs, metric)
     ordered = sorted(blocks)
     # With six blocks, dropping any one leaves either the third or fourth as median.
     middle = ordered[2:4]
@@ -132,7 +165,7 @@ def report_study(runs):
 
 
 def analyze(root):
-    rounds, smoke, samples, rate = read_plan(root)
+    rounds, smoke, samples, rate, session = read_plan(root)
     isolated = rate is None
     study = isolated and rounds == STUDY_ROUNDS
     phases = ('W4',) if isolated else PHASES
@@ -151,7 +184,12 @@ def analyze(root):
             config = c
             ws = run['workloads']
             sig = [(w['name'], w['ops_unit'], w['latency']) for w in ws]
-            if study:
+            if session:
+                base = 22000 + 4000 * (session - 1) + 1000 * i + (500 if backend == 'xetcd' else 0)
+                endpoints = [f'127.0.0.1:{base + offset}' for offset in (179, 279, 379)]
+                require(run['endpoints'] == endpoints and run['leader'] in endpoints and run['follower'] in endpoints,
+                        f'{label}: repeat cluster endpoints differ from plan')
+            if study or session:
                 require(c['value_bytes'] == 128054 and c['dataset_sha256'] == STUDY_DATASET,
                         f'{label}: dataset differs from original LIST pilot')
             if isolated:
@@ -170,6 +208,9 @@ def analyze(root):
             runs[backend].append(ws)
 
     # Do not print a partial comparison if a later pair is incomplete.
+    if session:
+        report_repeat(runs, session)
+        return
     if study:
         report_study(runs)
         return

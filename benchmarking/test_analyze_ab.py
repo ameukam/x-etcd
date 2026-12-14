@@ -38,8 +38,25 @@ def write_study_plan(root, first='exxeexxeexxe'):
     (root / 'environment.txt').write_text(STUDY_ENV)
 
 
-def write_study_trials(root, p99, **overrides):
-    write_study_plan(root)
+def write_repeat_plan(root, session):
+    labels = ['etcd-r1', 'xetcd-r1', 'xetcd-r2', 'etcd-r2',
+              'xetcd-r3', 'etcd-r3', 'etcd-r4', 'xetcd-r4']
+    cpus = [4, 4, 1, 1] if session == 1 else [1, 1, 4, 4]
+    (root / 'plan.txt').write_text(f'list-repeat-v1-s{session}\n' +
+                                   ''.join(label.replace('-r', ' ') + '\n' for label in labels))
+    (root / 'order.txt').write_text(''.join(f'2026-01-01T00:00:00Z {label}\n' for label in labels))
+    (root / 'server-cpu.txt').write_text(''.join(f'{label}-n{n} {cpus[i // 2]}\n'
+                                                 for i, label in enumerate(labels) for n in (1, 2, 3)))
+    (root / 'environment.txt').write_text(
+        'ROUNDS=4 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0\nGOMAXPROCS=4 GOMEMLIMIT=default\n'
+        'etcd_sha256=2b7b9b8377f6983657311216dce89dfa1d58e530c647060c3b28ec986a44d08e\n')
+
+
+def write_study_trials(root, p99, *, session=None, **overrides):
+    if session:
+        write_repeat_plan(root, session)
+    else:
+        write_study_plan(root)
     config = dict(profile='list-pilot-v1', smoke=False, w4_samples=1000, warmup=64, list_keys=64,
                   percentile='nearest_rank', value_bytes=128054,
                   dataset_sha256='a9c8379b95f8df60914020688d9b317083b8137619965d388355b9828a6e1ef2')
@@ -51,7 +68,127 @@ def write_study_trials(root, p99, **overrides):
                      ops=1000, attempts=1000, errors=0, overload=0, sec=sec, ops_sec=1000 / sec,
                      p50_ms=ms, p95_ms=ms, p99_ms=ms, samples_ms=[ms] * 1000)
             run = dict(label=label, valid=True, leader='a', follower='b', config=config, workloads=[w])
+            if session:
+                base = (22000 if session == 1 else 26000) + 1000 * r + (500 if backend == 'xetcd' else 0)
+                endpoints = [f'127.0.0.1:{base + offset}' for offset in (179, 279, 379)]
+                run.update(leader=endpoints[0], follower=endpoints[1], endpoints=endpoints)
+                if backend == 'xetcd':
+                    w.update(p50_ms=ms / 4, p95_ms=ms / 2,
+                             samples_ms=[ms] * 50 + [ms / 2] * 450 + [ms / 4] * 500)
             (root / f'{label}.json').write_text(json.dumps(run))
+
+
+class ListRepeat(unittest.TestCase):
+    def test_session_blocks_keep_pair_order_treatment_and_all_four_metrics(self):
+        for session, cpus in [(1, [4, 1]), (2, [1, 4])]:
+            with self.subTest(session=session), TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
+                root = Path(tmp)
+                write_study_trials(root, [9, 1, 4, 16], session=session)
+                analyze(root)
+                lines = out.getvalue().splitlines()
+                self.assertEqual(len(lines), 2)
+                self.assertTrue(all(line.startswith('REPEAT {') and line.count(' ') == 1 for line in lines))
+                rows = [json.loads(line.removeprefix('REPEAT ')) for line in lines]
+                for i, (a, b, gm, first) in enumerate([(9, 1, 3, ['etcd', 'xetcd']),
+                                                       (4, 16, 8, ['xetcd', 'etcd'])]):
+                    self.assertEqual(rows[i], dict(
+                        session=session, server_procs=cpus[i], first=first,
+                        ratios=dict(p50_ms=[a / 256, b / 256], p95_ms=[a / 128, b / 128],
+                                    p99_ms=[a / 64, b / 64], ops_sec=[1 / 3, 1 / 3]),
+                        blocks=dict(p50_ms=gm / 256, p95_ms=gm / 128, p99_ms=gm / 64, ops_sec=1 / 3)))
+
+
+    def test_schedule_is_checked_independently_of_order_and_member_logs(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_repeat_plan(root, 1)
+            for name in ('order.txt', 'server-cpu.txt', 'plan.txt'):
+                path = root / name
+                lines = path.read_text().splitlines()
+                size = 3 if name == 'server-cpu.txt' else 1
+                lines[-2 * size:] = lines[-size:] + lines[-2 * size:-size]
+                path.write_text('\n'.join(lines) + '\n')
+                with self.subTest(swapped=name), self.assertRaises(ValueError):
+                    read_plan(root)
+
+    def test_exact_member_labels_cpus_and_client_environment_required(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_repeat_plan(root, 2)
+            env = root / 'environment.txt'
+            original = env.read_text()
+            for bad in [original.replace('=4 GOMEM', '=40 GOMEM'), original.replace('default', '1GiB'),
+                        original.replace('SMOKE=0', 'SMOKE=1'), original.replace('2b7b', 'dead'),
+                        original + 'GOMAXPROCS=1\n']:
+                env.write_text(bad)
+                with self.subTest(env=bad), self.assertRaises(ValueError):
+                    read_plan(root)
+            env.write_text(original)
+            cpu = root / 'server-cpu.txt'
+            launches = cpu.read_text().splitlines()
+            for bad in [launches[:-1], launches + launches[:1], launches[::-1],
+                        launches[:-1] + ['xetcd-r4-n3 1'], launches[:-1] + ['xetcd-r4-n2 4']]:
+                cpu.write_text('\n'.join(bad) + '\n')
+                with self.subTest(last=bad[-1]), self.assertRaises(ValueError):
+                    read_plan(root)
+            cpu.unlink()
+            with self.assertRaises(FileNotFoundError):
+                read_plan(root)
+
+    def test_bad_last_trial_or_consistently_wrong_dataset_rejects_both_blocks(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
+            root = Path(tmp)
+            for changes in [dict(dataset_sha256='0' * 64), dict(value_bytes=1), dict(w4_samples=999)]:
+                write_study_trials(root, [16] * 4, session=1, **changes)
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    analyze(root)
+            write_study_trials(root, [16] * 4, session=1)
+            path = root / 'xetcd-r4.json'
+            original = path.read_text()
+            for field in ('samples_ms', 'p50_ms', 'p95_ms', 'p99_ms', 'ops_sec', 'endpoints'):
+                run = json.loads(original)
+                w = run['workloads'][0]
+                if field == 'samples_ms':
+                    del w[field]
+                elif field == 'endpoints':
+                    run[field][2] = '127.0.0.1:23379'
+                else:
+                    w[field] += 1
+                path.write_text(json.dumps(run))
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    analyze(root)
+            self.assertEqual(out.getvalue(), '')
+
+    def test_runner_rejects_overrides_before_binary_lookup(self):
+        runner = Path(__file__).with_name('run_ab_etcd.sh')
+        for session in ('1', '2'):
+            env = dict(LIST_REPEAT=session, ETCD_BIN='/dev/null')
+            for key, value in [('LIST_REPEAT', '3'), ('LIST_REPEAT', ''), ('LIST_REPEAT', '01'),
+                               ('LIST_STUDY', '1'), ('LIST_PILOT', '1'), ('SMOKE', '1'), ('ROUNDS', '4'),
+                               ('W4_SAMPLES', '1000'), ('W5_WRITE_RATE', '0'), ('ROUNDS', ''),
+                               ('GOMAXPROCS', '1'), ('GOMAXPROCS', ''), ('GOMEMLIMIT', '1GiB')]:
+                with self.subTest(session=session, key=key, value=value):
+                    p = subprocess.run(['bash', str(runner)], env=env | {key: value}, capture_output=True)
+                    self.assertEqual(p.returncode, 2, p.stderr)
+
+    def test_runner_retains_plan_and_stops_before_executing_unpinned_comparator(self):
+        runner = Path(__file__).with_name('run_ab_etcd.sh').resolve()
+        for session in (1, 2):
+            with self.subTest(session=session), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_repeat_plan(root, session)
+                wrong = root / 'wrong'
+                wrong.write_text('#!/bin/sh\nexit 74\n')
+                wrong.chmod(0o700)
+                results = root / 'rejected'
+                env = dict(LIST_REPEAT=str(session), TMPDIR=tmp, RESULTS_DIR=str(results), ETCD_BIN=str(wrong))
+                if session == 2:
+                    env['GOMAXPROCS'] = '4'
+                p = subprocess.run(['bash', str(runner)], cwd=runner.parent.parent, env=env, capture_output=True)
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertIn(b'comparator differs', p.stderr)
+                self.assertEqual((results / 'plan.txt').read_text(), (root / 'plan.txt').read_text())
+                self.assertIn('exit=2', (results / 'status.txt').read_text())
 
 
 class ListStudy(unittest.TestCase):
@@ -105,7 +242,7 @@ class ListStudy(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             write_study_plan(root)
-            self.assertEqual(read_plan(root), (12, False, 1000, None))
+            self.assertEqual(read_plan(root), (12, False, 1000, None, None))
             order = (root / 'order.txt').read_text().splitlines()
             for observed in [order[:-1], order + order[:2], order[:6] + order[7:5:-1] + order[8:]]:
                 (root / 'order.txt').write_text('\n'.join(observed))
@@ -148,7 +285,7 @@ class PairedEvidence(unittest.TestCase):
             for observed in [labels, labels[:-2], labels + labels, labels[:2] + labels[-1:1:-1]]:
                 (root / 'order.txt').write_text(''.join(f'2026-01-01T00:00:00Z {label}\n' for label in observed))
                 if observed == labels:
-                    self.assertEqual(read_plan(root), (2, True, 3, 32))
+                    self.assertEqual(read_plan(root), (2, True, 3, 32, None))
                 else:
                     with self.assertRaises(ValueError):
                         read_plan(root)
@@ -168,7 +305,7 @@ class PairedEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_plan(root)
             (root / 'environment.txt').write_text('GOMAXPROCS=4 GOMEMLIMIT=default\n')
-            self.assertEqual(read_plan(root), (4, False, 1000, None))
+            self.assertEqual(read_plan(root), (4, False, 1000, None, None))
             (root / 'plan.txt').write_text('list-pilot-v1\n' + '\n'.join(schedule[:4]))
             with self.assertRaises(ValueError):
                 read_plan(root)
