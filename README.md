@@ -30,6 +30,8 @@ The 65,000-node figure is a design target, not a demonstrated scale limit. `v0.1
 
 Follow [Contributing](CONTRIBUTING.md) to enable the staged-tree research gate, replay a trusted revision and inspect its evidence. These checks are local and separate from CI.
 
+The [trace experiment](docs/model/Replay.md) checks observed Raft actions and recovery checkpoints against the models. The [claim registry](docs/claims.json) links the questions to required tests, controls and inference limits.
+
 - **[Research & Engineering Journal (`docs/journal.md`)](docs/journal.md)**: Proposed crash-durability invariants (`I1`–`I8`), chronological engineering log, historical 3-node HA Raft A/B results vs upstream `etcd v3.7.4`, verification matrix, threats to validity, and open research questions.
 - **[Architecture Overview (`docs/architecture.md`)](docs/architecture.md)**: Subsystem summary and repository layout.
 - **[Isolated LIST pilot](docs/research.md#fixed-isolated-list-pilot-list-pilot-v1)**: a fixed dataset and one seed transaction per cluster, with raw sample replay and both backend orders.

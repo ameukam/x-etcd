@@ -170,31 +170,58 @@ def check_lease_elections():
     print(f'Replayed three lease elections and failovers ({calls} Status calls).', flush=True)
 
 
+def check_registry(claims):
+    registry = json.loads((ROOT / 'docs/claims.json').read_text())
+    text = (ROOT / 'docs/research.md').read_text().split('## Questions and evidence\n')[1].split('\n## ')[0]
+    questions = {f'Q{n}': q for n, q in re.findall(r'^(\d+)\. (.+)$', text, re.M)}
+    require(registry['format'] == 1 and set(registry['questions']) == set(questions),
+            'question registry differs from research protocol')
+    linked, profiles, datasets = set(), set(), set()
+    for name, question in registry['questions'].items():
+        require(question['limit'] and question['evidence'], f'{name}: missing evidence or limit')
+        require(name == 'Q3' or (question['models'] and question['contrast']), f'{name}: missing comparison')
+        question['question'] = questions[name]
+        linked.update(question['evidence'])
+        datasets.update(question.get('data', []))
+        references, controls = set(question['models']), set(question['contrast'])
+        require(references <= recovery.REFERENCES.keys() and
+                controls <= recovery.PROFILES.keys() - recovery.REFERENCES.keys(),
+                f'{name}: invalid reference or negative control')
+        modules = {recovery.PROFILES[ref][0] for ref in references}
+        require(all(recovery.PROFILES[c][0] in modules for c in controls), f'{name}: control lacks reference')
+        profiles.update(references | controls)
+    require(linked == claims.keys() and profiles == recovery.PROFILES.keys(), 'incomplete claim or profile links')
+    require(datasets == {'lease-election-v1', 'list-pilot-v1'}, 'incorrect frozen datasets')
+    registry['claims'] = claims
+    return registry
+
+
 def required_tests():
     recovery.check_profiles()
     check_list_pilot()
     check_lease_elections()
     for page in ('README.md', 'CONTRIBUTING.md', 'docs/architecture.md',
-                 'docs/model/README.md', 'docs/model/Election.md'):
+                 'docs/model/README.md', 'docs/model/Election.md', 'docs/model/Replay.md'):
         rows(ROOT / page)
     journal = rows(ROOT / 'docs/journal.md')
     claims = [row[0].strip('*') for row in journal if row[0].startswith('**I')]
     require(len(claims) == 8 and set(claims) == INVARIANTS, 'expected unique journal claims I1–I8')
     check_tables(journal)
-    covered, tests = set(), set()
+    evidence, tests = {}, set()
     for row in rows(ROOT / 'docs/research.md'):
         if not re.fullmatch('[ICM][0-9]+', row[0]):
             continue
-        require(len(row) == 4 and row[3] and row[0] not in covered, f'incomplete or duplicate {row[0]}')
-        covered.add(row[0])
+        require(len(row) == 4 and row[3] and row[0] not in evidence, f'incomplete or duplicate {row[0]}')
+        evidence[row[0]] = dict(package=row[1], tests=[], limit=row[3])
         require(row[1] in {'mvcc', 'server', 'internal/api/etcdserverpb', 'cmd/x-etcd-ab'}, f'unknown package: {row[1]}')
         for name in row[2].split(', '):
             require(re.fullmatch(r'`Test\w+`', name), f'{row[0]}: invalid probe {name}')
+            evidence[row[0]]['tests'].append(name.strip('`'))
             tests.add((row[1], name.strip('`')))
-    require(covered == INVARIANTS | {'C1', 'C2', 'C3', 'C4', 'C5', 'M4', 'M5', 'M6'},
+    require(evidence.keys() == INVARIANTS | {f'C{i}' for i in range(1, 9)} | {'M4', 'M5', 'M6'},
             'incomplete research evidence matrix')
     print(f'Checked I1–I8, 36 historical rows and {len(tests)} required test names.', flush=True)
-    return tests
+    return tests, check_registry(evidence)
 
 
 def run_tests(tests, output):
@@ -204,14 +231,38 @@ def run_tests(tests, output):
     print(' '.join(command), flush=True)
     with output.open('x') as stream:
         subprocess.run(command, cwd=ROOT, stdout=stream, check=True)
-    passed = set()
+    collect_traces(output, tests)
+    print(f'All {len(tests)} required local tests passed under -race.')
+    return command
+
+
+def collect_traces(output, tests):
+    passed, events, cuts = set(), None, {}
     with output.open() as stream:
         for line in stream:
             event = json.loads(line)
-            if event['Action'] == 'pass' and 'Test' in event:
-                passed.add((event['Package'].removeprefix('github.com/ameukam/x-etcd/'), event['Test']))
-    require(not tests - passed, f'missing or skipped tests: {sorted(tests - passed)}')
-    print(f'All {len(tests)} required local tests passed under -race.')
+            if 'Test' not in event:
+                continue
+            package = event['Package'].removeprefix('github.com/ameukam/x-etcd/')
+            test = event['Test']
+            if event['Action'] == 'pass':
+                passed.add((package, test))
+            if package != 'server' or event['Action'] != 'output':
+                continue
+            line = event['Output']
+            if test == 'TestRaftSplitSchedule' and 'ELECTION_TRACE ' in line:
+                require(events is None, 'duplicate election trace')
+                events = json.loads(line.split('ELECTION_TRACE ', 1)[1])
+            if test.startswith('TestRaftCrashWindows/') and 'RECOVERY_CUT ' in line:
+                cut = test.split('/', 1)[1]
+                require(cut not in cuts, f'duplicate recovery cut {cut}')
+                cuts[cut] = json.loads(line.split('RECOVERY_CUT ', 1)[1])
+    snapshots = {'local/before', 'local/torn', 'local/complete', 'incoming/header', 'incoming/body',
+                 'incoming/last-byte', 'incoming/complete', 'append/torn', 'append/complete'}
+    required = tests | {('server', f'TestRaftSnapshotCuts/{name}') for name in snapshots}
+    required.update(('server', f'TestRaftCrashWindows/{name}') for name in cuts)
+    require(not required - passed, f'missing or skipped tests: {sorted(required - passed)}')
+    recovery.observations(output.parent, events, cuts)
 
 
 if __name__ == '__main__':
@@ -219,9 +270,14 @@ if __name__ == '__main__':
     parser.add_argument('--run', type=Path, metavar='NEW_JSONL_FILE', help='execute the evidence matrix')
     args = parser.parse_args()
     try:
-        probes = required_tests()
+        probes, registry = required_tests()
         if args.run:
-            recovery.replay(args.run.parent)
-            run_tests(probes, args.run)
+            registry['command'] = run_tests(probes, args.run)
+            registry['tests'] = args.run.name
+            registry['observations'] = 'Observations.tla'
+            registry['witnesses'] = 'counterexamples.json'
+            registry['experiments'] = recovery.replay(args.run.parent)
+            with (args.run.parent / 'manifest.json').open('x') as stream:
+                json.dump(registry, stream, indent=2)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(f'Research validation failed: {error}')

@@ -66,6 +66,11 @@ printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
         shellcheck benchmarking/run_ab_etcd.sh
         java -version >"$run/java.txt" 2>&1
         shasum -a 256 "$TLA_JAR" docs/model/*.cfg docs/model/*.tla >"$run/inputs.txt"
+        if [ -f docs/claims.json ]; then
+            shasum -a 256 go.mod go.sum hack/*.py docs/claims.json docs/research.md \
+                docs/model/*.md server/*.go benchmarking/analyze_ab.py \
+                benchmarking/data/*/sha256 >>"$run/inputs.txt"
+        fi
     fi
     {
         printf 'tree=%s\n' "$tree"
@@ -81,6 +86,9 @@ printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
         fi
         exit 1
     }
+    if [ -f "$run/inputs.txt" ]; then
+        shasum -a 256 -c "$run/inputs.txt" >/dev/null
+    fi
     cd "$run"
     date -u '+end=%Y-%m-%dT%H:%M:%SZ' >>environment.txt
     shasum -a 256 ./* >sha256

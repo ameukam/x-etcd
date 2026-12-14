@@ -1,0 +1,31 @@
+{
+  "format": 1,
+  "questions": {
+    "Q1": {
+      "evidence": ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "C3", "C6", "C7"],
+      "models": ["Recovery", "Held", "Replay"],
+      "contrast": ["EarlyCommit", "EarlyTrim", "Reuse", "SplitMarker", "MissingWitness", "LostPut"],
+      "limit": "One follower Put and selected file prefixes; the incoming snapshot experiment has no TLA+ refinement mapping."
+    },
+    "Q2": {
+      "evidence": ["I8", "C1", "C2", "C3", "C4"],
+      "models": ["Recovery"],
+      "contrast": ["BlindCAS", "StaleValue", "Reuse"],
+      "limit": "Fixed command order and sampled histories, not a proof of linearizability."
+    },
+    "Q3": {
+      "evidence": ["M4", "M5", "M6"],
+      "models": [],
+      "contrast": [],
+      "data": ["list-pilot-v1"],
+      "limit": "A frozen one-host comparison and workload validity checks, not a general performance claim."
+    },
+    "Q4": {
+      "evidence": ["C5", "C8"],
+      "models": ["ElectionSafety", "ElectionProgress", "Replay"],
+      "contrast": ["ElectionLostVote", "ElectionSplit", "ElectionDeadline", "ElectionStatus", "NoGrant"],
+      "data": ["lease-election-v1"],
+      "limit": "Controlled message delivery and separately measured loopback observations do not explain a historical timeout."
+    }
+  }
+}
