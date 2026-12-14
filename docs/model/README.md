@@ -20,7 +20,7 @@ Run the [local gate](../../CONTRIBUTING.md) to reproduce from this tree. TLC 1.7
 | Recovery | 12007 | 3852 | 31 | Eventually always `Done` with progress of `Work` |
 | Held | 12007 | 3852 | 31 | Eventually always `Done` or `Held` with only local progress |
 
-Both check `Durable`, `Atomic`, `Ordered`, `Correlated` and `Visible`. The state graphs are identical because fairness changes which infinite behaviors are acceptable, not which states are reachable. The gate checks configurations, exit codes, named invariant failures, trace presence and reference graph counts. It retains `model.tsv` and all nine logs per tree. A negative control must violate the intended property, not merely exit unsuccessfully.
+Both check `Durable`, `Atomic`, `Ordered`, `Correlated` and `Visible`. The state graphs are identical because fairness changes which infinite behaviors are acceptable, not which states are reachable. The gate checks configurations, exit codes, named invariant failures, trace presence and reference graph counts. It retains `model.tsv`, nine recovery logs and six [election logs](Election.md) per tree. A negative control must violate the intended property, not merely exit unsuccessfully.
 
 | Fault configuration | Counterexample from TLC | Go evidence or gap in [the matrix](../research.md) |
 |---|---|---|

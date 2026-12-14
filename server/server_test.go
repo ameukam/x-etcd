@@ -547,7 +547,9 @@ func TestRaft3NodeLeaseReplicationAndFailover(t *testing.T) {
 	cfgs := make([]server.Config, 3)
 	for i := range 3 {
 		dir := filepath.Join(root, fmt.Sprintf("node-%d", i+1))
-		_ = os.MkdirAll(dir, 0o755)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("prepare member %d: %v", peers[i].ID, err)
+		}
 		cfgs[i] = server.Config{
 			Name:           peers[i].Name,
 			ListenAddr:     "127.0.0.1:0",
@@ -562,78 +564,91 @@ func TestRaft3NodeLeaseReplicationAndFailover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartCluster: %v", err)
 	}
+	var clients [3]*clientv3.Client
 	defer func() {
-		for _, n := range nodes {
+		for i, n := range nodes {
+			if clients[i] != nil {
+				if err := clients[i].Close(); err != nil {
+					t.Errorf("close client %d: %v", peers[i].ID, err)
+				}
+			}
 			if n != nil {
-				_ = n.Stop()
+				if err := n.Stop(); err != nil {
+					t.Errorf("stop member %d: %v", peers[i].ID, err)
+				}
 			}
 		}
 	}()
 
-	findLeader := func() int {
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			for _, n := range nodes {
-				if n == nil {
-					continue
-				}
-				cli := newTestClient(t, n.Addr())
-				c, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-				st, err := cli.Status(c, n.Addr())
-				cancel()
-				_ = cli.Close()
-				if err == nil && st.Leader != 0 {
-					for idx := range peers {
-						if peers[idx].ID == st.Leader && nodes[idx] != nil {
-							return idx
-						}
-					}
-				}
-			}
-			time.Sleep(100 * time.Millisecond)
+	var voters [3]leaseVoter
+	for i, n := range nodes {
+		addr := n.Addr()
+		clients[i] = newTestClient(t, addr)
+		voters[i] = leaseVoter{peers[i].ID, func(ctx context.Context) (*clientv3.StatusResponse, error) {
+			return clients[i].Status(ctx, addr)
+		}}
+	}
+	checkHeader := func(op string, h *pb.ResponseHeader, leader leaseElection) {
+		t.Helper()
+		want := &cfgs[leader.index]
+		if h == nil || h.ClusterId != want.ClusterID || h.MemberId != want.MemberID || h.RaftTerm != leader.term {
+			t.Fatalf("%s: header=%+v, want cluster=%d member=%d term=%d", op, h, want.ClusterID, want.MemberID, leader.term)
 		}
-		t.Fatalf("no leader elected")
-		return -1
 	}
 
-	lIdx := findLeader()
-	cli := newTestClient(t, nodes[lIdx].Addr())
-	c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	lr, err := cli.Grant(c, 30)
+	initial, err := observeLeaseElection(t.Context(), t, cfgs[0].ClusterID, voters, nil)
 	if err != nil {
-		cancel()
-		_ = cli.Close()
-		t.Fatalf("Grant: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := cli.Put(c, "/raft/leased-key", "alive", clientv3.WithLease(lr.ID)); err != nil {
-		cancel()
-		_ = cli.Close()
-		t.Fatalf("Put with lease: %v", err)
+	cli := clients[initial.index]
+	c, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	lr, err := cli.Grant(c, 30)
+	if err != nil || lr.Error != "" || lr.ID == 0 || lr.TTL != 30 {
+		t.Fatalf("initial Grant: err=%v lease=%+v", err, lr)
 	}
+	checkHeader("initial Grant", lr.Header, initial)
+	put, err := cli.Put(c, "/raft/leased-key", "alive", clientv3.WithLease(lr.ID))
 	cancel()
-	_ = cli.Close()
+	if err != nil {
+		t.Fatalf("initial Put with lease: %v", err)
+	}
+	checkHeader("initial Put", put.Header, initial)
 
-	// Kill leader and fail over to a surviving node.
-	_ = nodes[lIdx].Stop()
-	nodes[lIdx] = nil
+	// Stop the observed leader before starting the reelection budget.
+	if err := cli.Close(); err != nil {
+		t.Fatalf("close initial leader client: %v", err)
+	}
+	clients[initial.index] = nil
+	err = nodes[initial.index].Stop()
+	nodes[initial.index] = nil
+	if err != nil {
+		t.Fatalf("stop initial leader %d: %v", peers[initial.index].ID, err)
+	}
 
-	newLeaderIdx := findLeader()
-	nCli := newTestClient(t, nodes[newLeaderIdx].Addr())
-	defer nCli.Close()
-	c2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	next, err := observeLeaseElection(t.Context(), t, cfgs[0].ClusterID, voters, &initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nCli := clients[next.index]
+	c2, cancel2 := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel2()
 
 	ttl, err := nCli.TimeToLive(c2, lr.ID, clientv3.WithAttachedKeys())
-	if err != nil || ttl.TTL <= 0 || len(ttl.Keys) != 1 || string(ttl.Keys[0]) != "/raft/leased-key" {
+	if err != nil || ttl.ID != lr.ID || ttl.TTL <= 0 || len(ttl.Keys) != 1 || string(ttl.Keys[0]) != "/raft/leased-key" {
 		t.Fatalf("lease not replicated across failover: err=%v ttl=%+v", err, ttl)
 	}
-	if _, err := nCli.Revoke(c2, lr.ID); err != nil {
+	checkHeader("reelection TimeToLive", ttl.Header, next)
+	revoke, err := nCli.Revoke(c2, lr.ID)
+	if err != nil {
 		t.Fatalf("Revoke on new leader: %v", err)
 	}
+	checkHeader("reelection Revoke", revoke.Header, next)
 	gr, err := nCli.Get(c2, "/raft/leased-key")
 	if err != nil || len(gr.Kvs) != 0 {
 		t.Fatalf("leased key not deleted after replicated revoke: err=%v kvs=%+v", err, gr)
 	}
+	checkHeader("reelection Get", gr.Header, next)
 }
 
 func TestRaft3NodeFollowerKeepAliveAndAuthFailover(t *testing.T) {

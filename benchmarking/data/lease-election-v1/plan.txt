@@ -1,0 +1,5 @@
+go version go1.27.5 darwin/arm64
+Three sequential invocations, fixed before running; retain every result, no replacements. One fresh local cluster per invocation. Reject a failed or missing test or race report. Descriptive only, no rate estimate.
+go test -race -v -count=1 -run ^(TestLeaseElectionRequiresLiveQuorum|TestLeaseElectionObservationWindow|TestRaft3NodeLeaseReplicationAndFailover)$ ./server
+b314c1e8dae6bef5a365071eca711a53f2582cba2fa360a545f54cff2c7f4117  server/server_test.go
+f978760ed7adbdd2755c95f330c9d46f1d93e72e50063350b8099926a6b9b247  server/raft_lease_election_test.go

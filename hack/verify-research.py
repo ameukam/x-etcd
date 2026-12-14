@@ -105,17 +105,20 @@ def check_tables(journal):
     require(tables == [WORKLOADS] * 4, 'expected all nine workloads in each of four historical tables')
 
 
-def check_list_pilot():
-    capture = ROOT / 'benchmarking/data/list-pilot-v1'
+def frozen_capture(profile, checksum):
+    capture = ROOT / 'benchmarking/data' / profile
     manifest = (capture / 'sha256').read_bytes()
-    # Freeze this observation set. A different experiment needs a new profile,
-    # not a replacement of individual rounds or changes to the original data.
-    require(sha256(manifest).hexdigest() == '387e3666faab76f02778abd6b904eb0d4677877a96cd187259e42271dee6a891',
-            'isolated LIST pilot manifest changed')
+    # A new experiment needs its own profile, not a replacement of individual rounds.
+    require(sha256(manifest).hexdigest() == checksum, f'{profile}: manifest changed')
     for line in manifest.decode().splitlines():
         digest, name = line.split('  ')
         require(sha256((capture / name).read_bytes()).hexdigest() == digest,
-                f'isolated LIST pilot checksum mismatch: {name}')
+                f'{profile}: checksum mismatch: {name}')
+    return capture
+
+
+def check_list_pilot():
+    capture = frozen_capture('list-pilot-v1', '387e3666faab76f02778abd6b904eb0d4677877a96cd187259e42271dee6a891')
     replay = subprocess.check_output([sys.executable, '-B', str(ROOT / 'benchmarking/analyze_ab.py'), str(capture)])
     require(replay == (capture / 'summary.txt').read_bytes(), 'isolated LIST summary differs from replay')
     article = (ROOT / 'docs/research.md').read_text()
@@ -126,10 +129,53 @@ def check_list_pilot():
     print('Replayed all four isolated LIST pairs and checked the reported medians.', flush=True)
 
 
+def check_lease_elections():
+    capture = frozen_capture('lease-election-v1', '86791735e82ce0d8cb7d87902aafe5e42f506df38b0489bd64e59b138b57a6e7')
+    article = (ROOT / 'docs/research.md').read_text()
+    # This capture contains only successful RPCs. Reject deviations rather
+    # than dropping observations or silently treating failed calls as votes.
+    report = re.compile(r'member=(\d+) header=&\{ClusterId:102 MemberId:\1 Revision:\d+ RaftTerm:(\d+)\} '
+                        r'leader=(\d+) term=\2 index=\d+ applied=\d+ learner=false errors=\[\] err=<nil>')
+    calls = 0
+    for run in range(1, 4):
+        lines = (capture / f'{run}.txt').read_text().splitlines()
+        result = [str(run)]
+        stopped = after = 0
+        for phase in ('initial', 'reelection'):
+            live = {1, 2, 3} - {stopped}
+            for number, line in enumerate(lines, 1):
+                prefix = f'phase={phase} stopped={stopped} after_term={after} round={number} elapsed='
+                require(line.startswith(prefix), f'run {run}: missing {phase} round {number}')
+                elapsed, status = line[len(prefix):].split(' status=')
+                votes = {int(member): (int(term), int(leader)) for member, term, leader in report.findall(status)}
+                require(votes.keys() == live, f'run {run}: incomplete observation: {line}')
+                calls += len(votes)
+                term = max(t for t, _ in votes.values())
+                leaders = [leader for t, leader in votes.values() if t == term and leader]
+                if term <= after or len(leaders) < 2 or len(set(leaders)) != 1:
+                    continue
+                leader = leaders[0]
+                if votes.get(leader) != (term, leader):
+                    continue
+                decision = f'phase={phase} quorum leader={leader} term={term} elapsed={elapsed}'
+                require(lines[number:number+1] == [decision], f'run {run}: expected {decision}')
+                result.extend([f'{leader}/{term}', elapsed])
+                stopped, after = leader, term
+                lines = lines[number+1:]
+                break
+            else:
+                raise ValueError(f'run {run}: no {phase} agreement')
+        require('| ' + ' | '.join(result) + ' |' in article, f'run {run}: election table changed')
+    require(f'All {calls} live Status calls' in article, 'election observation count differs')
+    print(f'Replayed three lease elections and failovers ({calls} Status calls).', flush=True)
+
+
 def required_tests():
     recovery.check_profiles()
     check_list_pilot()
-    for page in ('README.md', 'CONTRIBUTING.md', 'docs/architecture.md', 'docs/model/README.md'):
+    check_lease_elections()
+    for page in ('README.md', 'CONTRIBUTING.md', 'docs/architecture.md',
+                 'docs/model/README.md', 'docs/model/Election.md'):
         rows(ROOT / page)
     journal = rows(ROOT / 'docs/journal.md')
     claims = [row[0].strip('*') for row in journal if row[0].startswith('**I')]
@@ -145,7 +191,7 @@ def required_tests():
         for name in row[2].split(', '):
             require(re.fullmatch(r'`Test\w+`', name), f'{row[0]}: invalid probe {name}')
             tests.add((row[1], name.strip('`')))
-    require(covered == INVARIANTS | {'C1', 'C2', 'C3', 'C4', 'M4', 'M5', 'M6'},
+    require(covered == INVARIANTS | {'C1', 'C2', 'C3', 'C4', 'C5', 'M4', 'M5', 'M6'},
             'incomplete research evidence matrix')
     print(f'Checked I1–I8, 36 historical rows and {len(tests)} required test names.', flush=True)
     return tests

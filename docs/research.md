@@ -1,12 +1,13 @@
 # x-etcd research protocol
 
-`v0.1.1-research` is a correction to `v0.1.0-research`, not a new performance study. It does not certify durability, full etcd equivalence, a 65,000-node deployment, peer review or independent reproduction. The [journal](journal.md) contains historical reports. The tests below exercise this revision. The [executable specification](model/README.md) checks two bounded reference cases and seven negative controls. A success in one category cannot validate another.
+`v0.1.1-research` is a correction to `v0.1.0-research`, not a new performance study. It does not certify durability, full etcd equivalence, a 65,000-node deployment, peer review or independent reproduction. The [journal](journal.md) contains historical reports. The tests below exercise the working revision. The [recovery model](model/README.md) has two references and seven negative controls. The subsequent [election study](model/Election.md) adds two references and four negative controls. A success in one category cannot validate another.
 
 ## Questions and evidence
 
 1. Can an acknowledged mutation disappear after loss of unsynced writes or log compaction? Compare acknowledged values and revisions with replayed state. One missing acknowledged mutation refutes recovery for that execution.
 2. Can a reader see a failed batch or stale acknowledged state? Exercise delayed batches, rollback, failover and asymmetric partitions. A stale-read control must demonstrate that the checker can reject a bad history. Passing sampled histories is not a proof of linearizability.
 3. What is the cost of separating Raft persistence, apply and MVCC reads? Measure service rate, tail latency, memory, disk, errors and elections together. An increase in throughput accompanied by more failed requests or fewer delivered events is not an improvement at equal service quality.
+4. What evidence distinguishes a delayed election from a conflicting leader or an observer lagging behind? Separate durable voting, eventual agreement, observations within five seconds and actual lease operations. Do not equate any two of these outcomes.
 
 ## Local evidence matrix
 
@@ -26,6 +27,7 @@ These are executable probes for the [journal's proposed invariants](journal.md),
 | C2 | internal/api/etcdserverpb | `TestRangeResponseMarshalChunkedByteIdentical` | Matching bytes for selected messages do not establish full wire conformance. |
 | C3 | server | `TestRaftReplayDoesNotCompleteNewRequest`, `TestRaftCommandReplayCompatibility`, `TestRaftSnappyEntryDecodeAndCorruptHalt`, `TestRaft3NodeFullRestartPersistence` | Old replay must not resolve a new caller. Exercise old command formats separately from restart. |
 | C4 | server | `TestRaft3NodeClusterMembershipReplication`, `TestRaft3NodeFollowerKeepAliveAndAuthFailover`, `TestRaft3NodeLeaseReplicationAndFailover` | Membership, JSON commands and leases must still round-trip. Not a mixed-version upgrade certification. |
+| C5 | server | `TestLeaseElectionRequiresLiveQuorum`, `TestLeaseElectionObservationWindow`, `TestRaft3NodeLeaseReplicationAndFailover` | Reject conflicting, outdated, cross-round and late observations. Separate initial agreement from agreement after stopping the leader. Compare with [the election controls](model/Election.md), not a wall-clock liveness guarantee. |
 | M4 | cmd/x-etcd-ab | `TestListNearestRankAndRawOrder`, `TestListPilotRejectsChangedSnapshot` | Reject changed data or metadata as well as invalid samples. Not an uncertainty estimate. |
 | M5 | cmd/x-etcd-ab | `TestFixedArrivalsAccountForOverload`, `TestFixedArrivalsNonDivisibleRate` | Scheduled CAS load, not a guarantee of matching completed load. |
 | M6 | cmd/x-etcd-ab | `TestWatchAllConnectionsAndUniqueDeliveries`, `TestWatchRejectsDuplicatesGapsAndBadEvents`, `TestWatchTimeoutAndEarlyClose` | Require delivery on each subscription. Check duplicates, gaps, cancellation and early stream closure. |
@@ -49,6 +51,33 @@ Negative control: in a disposable export of `845a07f880a9a975275121d7ba3dff807a0
 The first local gate run on the review candidate passed 18 of 19 probes. The asymmetric-partition test did not observe a new leader after 1.2 seconds with member 2 partitioned. This does not distinguish delayed election from a liveness defect. The old test sampled once and could also accept a change to no leader. Inbound loss does not immediately suppress the leader's outgoing heartbeats. Quorum checks and randomized follower elections can outlast that sample.
 
 The revised [partition test](../server/raft_linearizability_test.go) checks the initial leader, keeps the inbound fault and workload active, and requires both survivors to identify the same new leader before healing. The five-second observation budget bounds the experiment, not the service. Report the observed interval, including timeouts. Do not pool results with the old fixed-duration experiment or discard the initial failure.
+
+### Lease failover observation: `lease-election-v1`
+
+**Question.** Does a fresh three-member cluster report a consistent leader before and after the first leader is stopped? The [earlier five-second failure](#local-list-observations) came from the lease probe, not the asymmetric partition test. Its helper accepted one report, discarded RPC errors and used the same failure message for both phases. Neither the old message nor total test duration identifies the phase. Preserve that failure. Changing the observer changes what constitutes success, so never pool those runs with this series.
+
+**Fixed protocol.** The [plan](../benchmarking/data/lease-election-v1/plan.txt) specifies three sequential race-enabled invocations on Darwin arm64, Go 1.27.5. It records both test-file hashes. The underlying server is from `0d4f2893142d751c19fe6f4c32c78b0f5a62f5f0`. Each invocation starts a fresh, three-voter loopback cluster with Pebble. Retain all attempts. A missing test, race or failed invocation invalidates the run; no replacement. From the repository root with the [local toolchain](../CONTRIBUTING.md), run this command three times for a **new** series, retaining each complete log:
+
+```sh
+GOWORK=off GOPROXY=off GONOPROXY=none GOTOOLCHAIN=local go test -race -v -count=1 \
+  -run '^(TestLeaseElectionRequiresLiveQuorum|TestLeaseElectionObservationWindow|TestRaft3NodeLeaseReplicationAndFailover)$' ./server
+```
+
+1. The [observer](../server/raft_lease_election_test.go) polls all live endpoints concurrently on a 100 ms ticker. Bound each call by 500 ms and by the remaining five-second phase budget. Record every round, including errors. Count neither a reply from the wrong cluster or member nor a learner, inconsistent header, zero term, RPC or server error. Never combine observations from different rounds.
+2. At the highest valid observed term require a live member naming itself and another voter naming it, without a conflicting nonzero leader in that term. Grant a 30-second lease and put a key through this member. Close its client and stop that server. Start a **new** five-second window only after stop returns. Require a higher term and agreement by both survivors. Check positive remaining TTL and the attached key, revoke and confirm key absence. Check cluster, member and term in each operation's response. This tests the lease path separately from leader reporting.
+3. Elapsed time runs from the start of each observation window through completion of the first qualifying round. It includes client and sampling delay and excludes cluster setup and stopping the leader. It does not measure exact election time, write downtime or uninterrupted leadership. [Status](../server/cluster_maint.go) samples server fields separately. Concurrent calls do not produce an atomic snapshot.
+
+| Run | Initial leader/term | Observed after | New leader/term | Observed after stop |
+|---|---|---|---|---|
+| 1 | 2/2 | 1.102083875s | 3/3 | 1.002946375s |
+| 2 | 3/2 | 1.101382083s | 1/5 | 4.3024745s |
+| 3 | 2/2 | 1.20211225s | 3/3 | 1.402145959s |
+
+All three runs passed. All 251 live Status calls returned without an RPC error. In [run 2](../benchmarking/data/lease-election-v1/2.txt) both survivors still named stopped member 3 at 1.503098s. They reported no leader in term 3 at 1.605813542s and term 4 at 3.102977125s, then member 1 in term 5. This shows delayed observed agreement even with successful Status RPCs. These are three runs, not 251 independent elections. There is no failure-rate estimate or evidence that the earlier failure is fixed.
+
+The [bounded model](model/Election.md) permits repeated split votes and late agreement under eventual delivery opportunities. The live observations do not expose ballots. They cannot distinguish split votes from transport delay, scheduling or another cause. The stronger experiment would record pre-votes, durable votes, message delivery and ticks alongside these observations with an explicit perturbation control. Do not assign a cause from matching term counts alone.
+
+**Replay, not recollection.** The [frozen subset](../benchmarking/data/lease-election-v1/) contains every live round and decision, the lease test result, plan and invocation exits. It omits paths, unrelated log lines and synthetic control output. `python3 -B hack/verify-research.py` verifies the checksums, reconstructs the first qualifying round of each phase from endpoint reports and compares it with this table. It cannot authenticate the original execution. Later commit checks run a fresh probe without changing the series.
 
 ## Reading the experiments
 
@@ -123,7 +152,7 @@ The gate checks the frozen manifest, replays the samples and checks the reported
 
 The software is [Apache-2.0](../LICENSE); use [CITATION.cff](../CITATION.cff) for software credit. Confirm human contributions, author consent, conflicts, funding, third-party rights, dataset permissions and the manuscript license separately. Remove identifiers, private infrastructure details and local paths from materials for anonymous review as permitted by the venue. Keep the unredacted evidence private. Obtain approval before uploading anything. A public project name, commit history and ORCID can identify the authors.
 
-**AI provenance for these revisions:** an OpenAI coding assistant drafted the citation and contribution materials, research protocol, validation scripts and editorial qualifications, revised the partition experiment, ran local checks and assisted with technical critique. It also wrote the recovery model, request-correlation changes, transaction and recovery probes, and measurement revisions. This does not establish how the original implementation or historical results were produced. Verify and disclose that history separately. Human authors must verify the sources, methods, results and argument and write the submission themselves.
+**AI provenance for these revisions:** an OpenAI coding assistant drafted the citation and contribution materials, research protocol, validation scripts and editorial qualifications, revised the partition experiment, ran local checks and assisted with technical critique. It also wrote the recovery and election models, request-correlation changes, transaction, election and recovery probes, and measurement revisions. This does not establish how the original implementation or historical results were produced. Verify and disclose that history separately. Human authors must verify the sources, methods, results and argument and write the submission themselves.
 
 Before submission select a venue, track, year and stage, and record the policy check date. Verify the current rules rather than assuming a common template:
 
