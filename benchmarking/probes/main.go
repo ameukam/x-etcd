@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Command probes creates a go build -overlay for the local headroom study.
-// Neither the delay switch nor the probes exist in an ordinary server build.
+// Command probes creates a go build -overlay for the local headroom study
+// and watch registration schedules. Neither exists in an ordinary build.
 package main
 
 import (
@@ -66,6 +66,14 @@ func replace(src, old, next string) string {
 
 func instrument(name, src string) string {
 	switch name {
+	case "server/watch.go":
+		src = replace(src, "type watchHub struct {", "type watchHub struct {\n creationCut func(string, int64)")
+		const scan = "events, curRev, compactRev, herr := s.store.ScanHistory(cr.StartRevision, cr.Key, cr.RangeEnd, cr.PrevKv)"
+		const publish = "batch := []*pb.WatchResponse{{\n\t\t\t\t\tHeader:  s.header(curRev),"
+		src = replace(src, scan, scan+`
+			if s.watches.creationCut != nil { s.watches.creationCut("scanned", id) }`)
+		return replace(src, publish, `if s.watches.creationCut != nil { s.watches.creationCut("publishing", id) }
+			`+publish)
 	case "server/raft_wal.go":
 		return replace(src, "if syncWrite {\n\t\treturn syncWALFile(w.curFile)",
 			"if syncWrite {\n\t\treturn headroomSync(w.curFile)") + `
@@ -123,7 +131,7 @@ func main() {
 		log.Fatal(err)
 	}
 	files := make(map[string]string)
-	for _, name := range []string{"server/raft_wal.go", "server/raft.go", "server/http.go", "mvcc/store.go"} {
+	for _, name := range []string{"server/raft_wal.go", "server/raft.go", "server/http.go", "mvcc/store.go", "server/watch.go"} {
 		data, err := os.ReadFile(name)
 		if err != nil {
 			log.Fatal(err)
@@ -136,14 +144,26 @@ func main() {
 		if err := os.WriteFile(path, out, 0600); err != nil {
 			log.Fatal(err)
 		}
-		files[name] = path
+		if name == "server/watch.go" {
+			writeOverlay(filepath.Join(dir, "watch.json"), map[string]string{
+				name:                           path,
+				"server/watch_handoff_test.go": "benchmarking/probes/testdata/watch_handoff_test.go",
+			})
+		} else {
+			files[name] = path
+		}
 	}
+	path := filepath.Join(dir, "overlay.json")
+	writeOverlay(path, files)
+	fmt.Println(path)
+}
+
+func writeOverlay(path string, files map[string]string) {
 	data, err := json.Marshal(map[string]any{"Replace": files})
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "overlay.json"), data, 0600); err != nil {
+	if err := os.WriteFile(path, data, 0600); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(filepath.Join(dir, "overlay.json"))
 }

@@ -66,10 +66,19 @@ printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
         shellcheck benchmarking/run_ab_etcd.sh
         if [ -f benchmarking/arena/run.py ]; then
             shellcheck benchmarking/arena/build.sh
-            python3 -B -m unittest discover -s benchmarking -p test_mechanisms.py -v >"$run/mechanism-tests.txt" 2>&1 || {
-                cat "$run/mechanism-tests.txt" >&2
-                exit 1
-            }
+            # A requested revision may predate either replay module.
+            if [ -f benchmarking/mechanisms.py ]; then
+                python3 -B -m unittest discover -s benchmarking -p test_mechanisms.py -v >"$run/mechanism-tests.txt" 2>&1 || {
+                    cat "$run/mechanism-tests.txt" >&2
+                    exit 1
+                }
+            fi
+            if [ -f benchmarking/zonal_report.py ]; then
+                python3 -B -m unittest discover -s benchmarking -p test_zonal_report.py -v >"$run/zonal-tests.txt" 2>&1 || {
+                    cat "$run/zonal-tests.txt" >&2
+                    exit 1
+                }
+            fi
             python3 -B -m unittest discover -s benchmarking/arena -p 'test_*.py' -v >"$run/arena-tests.txt" 2>&1 || {
                 cat "$run/arena-tests.txt" >&2
                 exit 1
@@ -86,6 +95,17 @@ printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
                 -run '^Test(P0HTTPProbesAndMetrics|Raft3NodeClusterMembershipReplication|ApplyBatchInsertThenCompare)$' \
                 ./server ./mvcc >"$run/probes.txt" || { cat "$run/probes.txt" >&2; exit 1; }
             (cd "$snapshot/overlay" && shasum -a 256 ./*.go) >"$run/overlay.sha256"
+            if [ -f benchmarking/probes/testdata/watch_handoff_test.go ]; then
+                go test -mod=readonly -race -v -count=1 -overlay="$snapshot/overlay/watch.json" \
+                    -run '^TestWatchCreationHandoff$' ./server >"$run/watch-cuts.txt" || {
+                    cat "$run/watch-cuts.txt" >&2
+                    exit 1
+                }
+                for cut in scanned publishing; do
+                    grep -Fq -- "--- PASS: TestWatchCreationHandoff/$cut " "$run/watch-cuts.txt"
+                done
+                shasum -a 256 benchmarking/probes/testdata/*.go >>"$run/inputs.txt"
+            fi
             shasum -a 256 benchmarking/probes/*.go >>"$run/inputs.txt"
         fi
         java -version >"$run/java.txt" 2>&1

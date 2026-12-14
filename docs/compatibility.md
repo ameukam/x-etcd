@@ -42,6 +42,31 @@ With no other application writers, grant a lease, attach a key, write an unlease
 
 Lease membership is now checked for executed writes, not for unselected transaction branches. Revocation cannot take a snapshot of attached keys partway through a standalone write. The regression requires both errors, the original revision, only the original key at version one and unchanged live lease membership on each member. It passed after correction. The test does not model every expiry or recovery interleaving. This changes state-machine behavior for invalid commands: use homogeneous fresh clusters for this comparison. Do not infer mixed-version replay safety or repair of preexisting invalid data.
 
+## Watch creation counterexample
+
+A later staged-tree gate failed `WatchProgressResume`: the first result channel closed instead of returning the added object at revision 3. This failure occurred **after** the passing inventory above, on the same watch implementation used for the [three-zone acquisition](zonal.md). The gate retained the failed run and issued no receipt. Its log alone does not identify a unique interleaving.
+
+The [controlled schedules](../benchmarking/probes/testdata/watch_handoff_test.go) reproduced two defects. On one real gRPC stream, create a witness watch and pause registration of a second watch with matching history at revision 2. Commit revision 3 and require its delivery to the witness before resuming the second registration.
+
+- **After the scan, before the old registration:** no revision 3 before the five-second deadline.
+- **Before queueing Created, after the old registration:** revision 3 arrived **before** Created.
+
+Both schedules require Created, revision 2, revision 3 and then the live suffix, exactly once per watch.
+
+The [official client's stream loop](https://github.com/etcd-io/etcd/blob/v3.7.3/client/v3/watch.go) assigns a watch ID on Created and can cancel an unexpected ID. The second schedule therefore provides a mechanism for premature closure. The first is a separate lost-event window. Neither schedule measures their frequency.
+
+[Watch registration](../server/watch.go) now subscribes before the snapshot but withholds live and progress delivery. It queues Created and history first, then checks the store revision under the dispatcher lock. If the store moved, the existing catch-up path scans the missing suffix. A future requested revision also bounds live delivery from below. No stream send holds the dispatcher lock. These controls do not establish total ordering between different watches, arbitrary progress-request timing or behavior across every compaction and reconnect.
+
+For the negative control use the acquisition revision with the current overlay generator and test only. The [generator](../benchmarking/probes/main.go) requires unique insertion points. Run from the repository root with a new directory; the watch overlay is separate from the headroom instrumentation.
+
+```sh
+out=$(mktemp -d)
+go run ./benchmarking/probes "$out/overlay" &&
+go test -mod=readonly -race -v -count=1 -overlay="$out/overlay/watch.json" -run '^TestWatchCreationHandoff$' ./server
+```
+
+The gate requires both schedules and the uninstrumented adapter inventory. The cloud observations and normalized inventory remain historical: **the watch correction was not in the cloud build**.
+
 ## Repeat locally
 
 From the repository root, use the [local build prerequisites](../CONTRIBUTING.md), cache both Go modules and set `ETCD_BIN` to the absolute path of the trusted comparator. Keep the two JSON streams separate. Use a new private directory per attempt and retain failures.

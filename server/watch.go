@@ -463,6 +463,19 @@ func (h *watchHub) register(w *watchSub) {
 	h.hasWatchers.Store(true)
 }
 
+// activate joins the live dispatcher only after Created and any history
+// are queued. The dispatcher takes mu for matching, not for stream I/O.
+// A write that passed us while paused must be recovered from MVCC.
+func (h *watchHub) activate(w *watchSub) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.server.store.Rev() > w.lastSentRev.Load() {
+		h.markUnsynced(w)
+		return
+	}
+	w.unsynced.Store(false)
+}
+
 func removeSub(subs []*watchSub, id int64) []*watchSub {
 	for i, s := range subs {
 		if s.id == id {
@@ -770,16 +783,18 @@ func (s *Server) Watch(stream pb.Watch_WatchServer) error {
 		}
 	}()
 
+	// Only the request loop owns this stream's registrations.
 	streamWatchers := make(map[int64]*watchSub)
-	var swMu sync.Mutex
+	unregister := func(id int64) {
+		delete(streamWatchers, id)
+		s.watches.unregister(id)
+	}
 
 	defer func() {
 		close(ws.done)
-		swMu.Lock()
 		for id := range streamWatchers {
 			s.watches.unregister(id)
 		}
-		swMu.Unlock()
 		<-senderDone
 	}()
 
@@ -864,9 +879,16 @@ func (s *Server) Watch(stream pb.Watch_WatchServer) error {
 				}
 			}
 
+			// Enable commit notifications before taking the snapshot, but
+			// keep both live delivery and periodic progress behind Created.
+			// Only activate may enqueue this subscription for catch-up.
+			w.unsynced.Store(true)
+			s.watches.register(w)
+			streamWatchers[id] = w
 			if cr.StartRevision > 0 {
 				events, curRev, compactRev, herr := s.store.ScanHistory(cr.StartRevision, cr.Key, cr.RangeEnd, cr.PrevKv)
 				if errors.Is(herr, rpctypes.ErrCompacted) {
+					unregister(id)
 					ws.sendBatch([]*pb.WatchResponse{
 						{
 							Header:  s.header(curRev),
@@ -885,11 +907,7 @@ func (s *Server) Watch(stream pb.Watch_WatchServer) error {
 				if herr != nil {
 					return herr
 				}
-				w.lastSentRev.Store(curRev)
-				s.watches.register(w)
-				swMu.Lock()
-				streamWatchers[id] = w
-				swMu.Unlock()
+				w.lastSentRev.Store(max(curRev, cr.StartRevision-1))
 
 				batch := []*pb.WatchResponse{{
 					Header:  s.header(curRev),
@@ -916,24 +934,17 @@ func (s *Server) Watch(stream pb.Watch_WatchServer) error {
 			} else {
 				curRev := s.store.Rev()
 				w.lastSentRev.Store(curRev)
-				s.watches.register(w)
-				swMu.Lock()
-				streamWatchers[id] = w
-				swMu.Unlock()
-
 				ws.sendOne(&pb.WatchResponse{
 					Header:  s.header(curRev),
 					WatchId: id,
 					Created: true,
 				})
 			}
+			s.watches.activate(w)
 
 		case *pb.WatchRequest_CancelRequest:
 			id := r.CancelRequest.WatchId
-			swMu.Lock()
-			delete(streamWatchers, id)
-			swMu.Unlock()
-			s.watches.unregister(id)
+			unregister(id)
 			ws.sendOne(&pb.WatchResponse{
 				Header:   s.header(s.store.Rev()),
 				WatchId:  id,
@@ -942,15 +953,16 @@ func (s *Server) Watch(stream pb.Watch_WatchServer) error {
 
 		case *pb.WatchRequest_ProgressRequest:
 			curRev := s.store.Rev()
-			swMu.Lock()
 			batch := make([]*pb.WatchResponse, 0, len(streamWatchers))
-			for id := range streamWatchers {
+			for id, w := range streamWatchers {
+				if w.canceled.Load() || w.unsynced.Load() {
+					continue
+				}
 				batch = append(batch, &pb.WatchResponse{
 					Header:  s.header(curRev),
 					WatchId: id,
 				})
 			}
-			swMu.Unlock()
 			ws.sendBatch(batch)
 		}
 	}
