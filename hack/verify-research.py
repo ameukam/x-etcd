@@ -279,23 +279,33 @@ def check_pressure(study, restart):
     print('Replayed eight mixed cells, four adapter runs and three before/after restart records.', flush=True)
 
 
-def check_headroom(study):
-    require(study['protocol'] == 'docs/headroom.md' and study['capture'] == 'benchmarking/data/headroom-v1'
-            and study['replay'] == f"python3 -B benchmarking/headroom.py {study['capture']}", 'headroom protocol')
-    capture = frozen_capture('headroom-v1', study['manifest_sha256'])
+def check_renewal(name, study):
+    script = f'benchmarking/{name}.py'
+    require(study['protocol'] == f'docs/{name}.md' and study['capture'] == f'benchmarking/data/{name}-v1'
+            and study['replay'] == f"python3 -B {script} {study['capture']}", f'{name} protocol')
+    capture = frozen_capture(f'{name}-v1', study['manifest_sha256'])
     page = (ROOT / study['protocol']).read_text()
     env = (capture / 'environment.txt').read_text().splitlines()
+    manifests = {'binaries.sha256': {'x-etcd', 'x-etcd-ab'}}
+    if name == 'headroom':
+        manifests['binaries.sha256'].add('probe')
+        manifests['overlay.sha256'] = {'./http.go', './raft.go', './raft_wal.go', './store.go'}
     require(all(study[k] in page for k in ('registered', 'source', 'manifest_sha256')) and
             [line for line in env if line.startswith('vcs.')] ==
-            [f"vcs.revision={study['source']}", 'vcs.modified=false'] * 3, 'headroom build provenance')
-    for file, names in [('binaries.sha256', {'probe', 'x-etcd', 'x-etcd-ab'}),
-                        ('overlay.sha256', {'./http.go', './raft.go', './raft_wal.go', './store.go'})]:
+            [f"vcs.revision={study['source']}", 'vcs.modified=false'] * len(manifests['binaries.sha256']),
+            f'{name} build provenance')
+    for file, names in manifests.items():
         entries = [line.split() for line in (capture / file).read_text().splitlines()]
         require(len(entries) == len(names) and {n for _, n in entries} == names and
                 all(re.fullmatch('[a-f0-9]{64}', digest) for digest, _ in entries), f'{file}: incomplete provenance')
-    replay = subprocess.check_output([sys.executable, '-B', str(ROOT / 'benchmarking/headroom.py'), str(capture)])
-    require(replay.decode().strip() in page, 'headroom rates, interventions or reported decisions differ')
-    print('Replayed both scheduler controls, nine RPC cells and seven sets of voter deltas.', flush=True)
+    command = [sys.executable, '-B', str(ROOT / script), str(capture)]
+    require(subprocess.check_output(command).decode().strip() in page, f'{name} observations or decisions differ')
+    if name == 'pulse':
+        require(subprocess.check_output([*command, '--seconds']) == (capture / 'seconds.csv').read_bytes(),
+                'pulse per-second outcomes differ')
+        print('Replayed eight mirrored pulses, 216 scheduled bins and four paired concurrency contrasts.', flush=True)
+    else:
+        print('Replayed both scheduler controls, nine RPC cells and seven sets of voter deltas.', flush=True)
 
 
 def check_registry(claims):
@@ -314,7 +324,8 @@ def check_registry(claims):
     require(registry['questions']['Q3']['challenge'] == 'docs/robustness.md', 'missing crossover protocol')
     check_crossover(registry['questions']['Q3'])
     check_pressure(registry['questions']['Q3']['pressure'], restart)
-    check_headroom(registry['questions']['Q3']['headroom'])
+    for name in ('headroom', 'pulse'):
+        check_renewal(name, registry['questions']['Q3'][name])
     for name, question in registry['questions'].items():
         require(question['limit'] and question['evidence'], f'{name}: missing evidence or limit')
         require(name == 'Q3' or (question['models'] and question['contrast']), f'{name}: missing comparison')
@@ -330,7 +341,7 @@ def check_registry(claims):
         profiles.update(references | controls)
     require(linked == claims.keys() and profiles == recovery.PROFILES.keys(), 'incomplete claim or profile links')
     require(datasets == {'lease-election-v1', 'list-pilot-v1', 'list-paired-v1',
-                         'list-repeat-v1-s1', 'list-repeat-v1-s2', 'lease-pressure-v1', 'headroom-v1'},
+                         'list-repeat-v1-s1', 'list-repeat-v1-s2', 'lease-pressure-v1', 'headroom-v1', 'pulse-v1'},
             'incorrect frozen datasets')
     registry['claims'] = claims
     return registry

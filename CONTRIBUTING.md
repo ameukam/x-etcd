@@ -36,6 +36,8 @@ The gate exercises the [paired comparison analyzer](benchmarking/analyze_ab.py) 
 
 The [headroom protocol](docs/headroom.md) uses a separate instrumented server build. The gate generates the overlay in a temporary directory, exercises replication, metrics and batch replay with injection disabled, and records `probes.txt` and `overlay.sha256`. Never install this diagnostic binary.
 
+The [mirrored pulse study](docs/pulse.md) uses the normal binary. Each gate replays the archived arrival outcomes, checks the reported tables and reconstructs the per-second CSV. Use a new directory outside the checkout for an independent timed run. Do not mix cells from different attempts.
+
 Cache the nested module dependencies as well (`cd tools/k8s-conformance && go mod download` during setup only). Each gate builds the staged candidate and checks five Kubernetes storage cases and a v3 client conflict in `kubernetes.jsonl`. It also requires both [batch rollback controls and three process restart trials](docs/pressure.md) on Unix. The gate does not run the upstream comparator or timed benchmarks. No cloud environment is required.
 
 The gate supplements, not replaces, the existing Go presubmits. Run `./hack/verify-test.sh` for the wider local suite and `./hack/verify-lint.sh` in a clean checkout for full linting; the latter runs `go mod tidy`.
