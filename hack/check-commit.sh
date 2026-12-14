@@ -64,6 +64,18 @@ printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
     fi
     if [ -f hack/recovery.py ]; then
         shellcheck benchmarking/run_ab_etcd.sh
+        if [ -f benchmarking/arena/run.py ]; then
+            shellcheck benchmarking/arena/build.sh
+            python3 -B -m unittest discover -s benchmarking/arena -p 'test_*.py' -v >"$run/arena-tests.txt" 2>&1 || {
+                cat "$run/arena-tests.txt" >&2
+                exit 1
+            }
+            go test -mod=readonly -race -count=1 -v ./benchmarking/arena >"$run/arena-go.txt" || {
+                cat "$run/arena-go.txt" >&2
+                exit 1
+            }
+            shasum -a 256 benchmarking/arena/*.go benchmarking/arena/*.py benchmarking/arena/*.sh >>"$run/inputs.txt"
+        fi
         if [ -f benchmarking/probes/main.go ]; then
             overlay=$(go run ./benchmarking/probes "$snapshot/overlay")
             HEADROOM_DELAY=0 go test -mod=readonly -count=1 -overlay="$overlay" \
