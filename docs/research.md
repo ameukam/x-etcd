@@ -26,7 +26,7 @@ These are executable probes for the [journal's proposed invariants](journal.md),
 | C2 | internal/api/etcdserverpb | `TestRangeResponseMarshalChunkedByteIdentical` | Matching bytes for selected messages do not establish full wire conformance. |
 | C3 | server | `TestRaftReplayDoesNotCompleteNewRequest`, `TestRaftCommandReplayCompatibility`, `TestRaftSnappyEntryDecodeAndCorruptHalt`, `TestRaft3NodeFullRestartPersistence` | Old replay must not resolve a new caller. Exercise old command formats separately from restart. |
 | C4 | server | `TestRaft3NodeClusterMembershipReplication`, `TestRaft3NodeFollowerKeepAliveAndAuthFailover`, `TestRaft3NodeLeaseReplicationAndFailover` | Membership, JSON commands and leases must still round-trip. Not a mixed-version upgrade certification. |
-| M4 | cmd/x-etcd-ab | `TestListNearestRankAndRawOrder` | Quantile calculation and sample retention, not uncertainty estimates. |
+| M4 | cmd/x-etcd-ab | `TestListNearestRankAndRawOrder`, `TestListPilotRejectsChangedSnapshot` | Reject changed data or metadata as well as invalid samples. Not an uncertainty estimate. |
 | M5 | cmd/x-etcd-ab | `TestFixedArrivalsAccountForOverload`, `TestFixedArrivalsNonDivisibleRate` | Scheduled CAS load, not a guarantee of matching completed load. |
 | M6 | cmd/x-etcd-ab | `TestWatchAllConnectionsAndUniqueDeliveries`, `TestWatchRejectsDuplicatesGapsAndBadEvents`, `TestWatchTimeoutAndEarlyClose` | Require delivery on each subscription. Check duplicates, gaps, cancellation and early stream closure. |
 
@@ -58,7 +58,7 @@ For new comparisons, predeclare the workload, client concurrency, object sizes, 
 
 ### Paired loopback protocol
 
-The [runner](../benchmarking/run_ab_etcd.sh) records `plan.txt` before starting any cluster. Its first row gives round count, smoke flag, W4 sample count and W5 offered rate. Each remaining row gives the backend and round. A round runs both backends sequentially on fresh three-member clusters. Upstream starts odd rounds and x-etcd starts even rounds. The default is four rounds; use an even number from 2 to 30. One round is allowed only for a smoke check. The workload sequence within a cluster stays fixed. There is no discarded warmup. Stop on the first invalid run and retain it. Do not select successful rounds from several attempts.
+The [runner](../benchmarking/run_ab_etcd.sh) records `plan.txt` before starting any cluster. Its first row gives round count, smoke flag, W4 sample count and W5 offered rate for the full suite, or the name of the fixed pilot below. Each remaining row gives the backend and round. A round runs both backends sequentially on fresh three-member clusters. Upstream starts odd rounds and x-etcd starts even rounds. The default is four rounds; use an even number from 2 to 30. One round is allowed only for a smoke check. The workload sequence within a cluster stays fixed. The full suite discards no warmup. Stop on the first invalid run and retain it. Do not select successful rounds from several attempts.
 
 Treat one round, not one operation, as the unit of comparison. The [analyzer](../benchmarking/analyze_ab.py) reports every within-round x-etcd/upstream ratio, the median of those ratios and the medians by starting backend. A rate ratio above one favors x-etcd; a p99 ratio below one favors x-etcd. These are not ratios of separately computed medians. A shift between order groups warrants investigation, not attribution. Deterministic alternation balances position but cannot eliminate drift, cache carryover, client saturation, host sharing or dependence across rounds. Four rounds are not a sample-size justification or a basis for a population confidence interval.
 
@@ -81,6 +81,24 @@ python3 -B benchmarking/analyze_ab.py "$RESULTS_DIR" | cmp - "$RESULTS_DIR/summa
 ```
 
 Local smoke provenance: the upstream server was built from cached `go.etcd.io/etcd/server/v3` v3.7.3 in a separate module with gRPC v1.84.0 and `genproto/googleapis/{api,rpc}` v0.0.0-20260921155816-b14227669459. The original dependency versions were not all cached. This is neither the historical v3.7.4 binary nor a release-binary comparison.
+
+### Fixed isolated LIST pilot: `list-pilot-v1`
+
+**Question.** How does client-observed p99 for an idle linearizable prefix read differ between these two builds on one loopback host when application write history is fixed? A timed write phase would let a faster backend create more prior versions. The [pilot](../cmd/x-etcd-ab/list_pilot.go) skips all other phases. Do not pool it with W4 in the full suite or the historical measurements.
+
+**Before collecting data:** use the cached comparator versions above and the same in-tree client on both sides. Fix `GOMAXPROCS=4` for each process. Run exactly four sequential pairs in the prescribed alternating order. Use a new private directory and no workload overrides:
+
+```bash
+export RESULTS_DIR="$PWD/../list-pilot-v1"
+GOMAXPROCS=4 LIST_PILOT=1 ETCD_BIN="$(command -v etcd)" ./benchmarking/run_ab_etcd.sh
+```
+
+1. On each fresh three-member cluster, connect to the endpoint initially identified as leader. Seed 64 keys in one transaction conditional on all being absent. Use the existing synthetic Pod generator with seeds 50000–50063 and a target of 2048 bytes. Compare actual total value bytes and SHA-256 of the ordered length-prefixed key/value pairs across all eight runs.
+2. Issue 64 unmeasured warmup requests, then exactly 1,000 sequential prefix reads on the same connection. No intentional writes during reads. The latency clock wraps only the client's `Get` call; the secondary completion-rate clock includes client validation and request setup.
+3. Require the exact seed header (cluster, member, term and revision), count, key order, values, version, create and modification revisions and lease on every read including warmup. Reject pagination, errors, incomplete runs, unmatched datasets or deviating order. Keep failed attempts. Do not replace pairs, stop early for favorable results or drop outliers. An unchanged header is an observation, not proof of uninterrupted leadership.
+4. Primary outcome: the median of the four within-pair x-etcd/upstream p99 ratios. Each p99 is rank 990 of 1,000 ascending samples. Report all four ratios, both order strata and the secondary completion-rate ratios. Replay the raw samples with the commands above. There are four pairs, not 8,000 independent trials. No hypothesis test, population confidence interval, production recommendation or general speedup claim follows from this pilot.
+
+This protocol controls application write history, not host scheduling, client overhead, compression, implementation-specific storage behavior or background work. It measures the complete client/server path, not Kubernetes API latency or the causal effect of a specific optimization.
 
 ## Publication decision
 

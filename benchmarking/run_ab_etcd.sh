@@ -5,8 +5,18 @@
 set -euo pipefail
 umask 077
 
+LIST_PILOT=${LIST_PILOT:-0}
 SMOKE=${SMOKE:-0}
-if [[ $SMOKE == 1 ]]; then
+if [[ $LIST_PILOT == 1 ]]; then
+  if [[ $SMOKE != 0 || -n ${ROUNDS:-} || -n ${W4_SAMPLES:-} || -n ${W5_WRITE_RATE:-} ]]; then
+    echo 'error: LIST_PILOT=1 requires the fixed profile without workload overrides' >&2
+    exit 2
+  fi
+  export GOMAXPROCS=4
+  ROUNDS=4
+  W4_SAMPLES=1000
+  W5_WRITE_RATE=0
+elif [[ $SMOKE == 1 ]]; then
   ROUNDS=${ROUNDS:-2}
   W4_SAMPLES=${W4_SAMPLES:-3}
   W5_WRITE_RATE=${W5_WRITE_RATE:-32}
@@ -15,8 +25,8 @@ else
   W4_SAMPLES=${W4_SAMPLES:-2000}
   W5_WRITE_RATE=${W5_WRITE_RATE:-1000}
 fi
-if [[ ! $ROUNDS =~ ^[1-9][0-9]?$ || $ROUNDS -gt 30 || ! $SMOKE =~ ^[01]$ ||
-      ! $W5_WRITE_RATE =~ ^[1-9][0-9]{0,6}$ || $W5_WRITE_RATE -gt 1000000 ||
+if [[ ! $LIST_PILOT =~ ^[01]$ || ! $ROUNDS =~ ^[1-9][0-9]?$ || $ROUNDS -gt 30 || ! $SMOKE =~ ^[01]$ ||
+      ($LIST_PILOT == 0 && ! $W5_WRITE_RATE =~ ^[1-9][0-9]{0,6}$) || $W5_WRITE_RATE -gt 1000000 ||
       ! $W4_SAMPLES =~ ^[1-9][0-9]*$ || ($SMOKE == 0 && $W4_SAMPLES -lt 1000) ]] ||
    ((ROUNDS % 2 && !(SMOKE && ROUNDS == 1))); then
   echo 'error: ROUNDS must be even (2..30; 1 allowed for smoke), SMOKE=0|1 W5_WRITE_RATE=1..1000000 W4_SAMPLES>=1000 (>=1 for smoke)' >&2
@@ -92,7 +102,11 @@ cp "$0" "$RESULTS_DIR/runner.sh"
 cp benchmarking/analyze_ab.py "$RESULTS_DIR/"
 # Record the complete schedule before building or starting either cluster.
 {
-  printf '%s %s %s %s\n' "$ROUNDS" "$SMOKE" "$W4_SAMPLES" "$W5_WRITE_RATE"
+  if [[ $LIST_PILOT == 1 ]]; then
+    echo 'list-pilot-v1'
+  else
+    printf '%s %s %s %s\n' "$ROUNDS" "$SMOKE" "$W4_SAMPLES" "$W5_WRITE_RATE"
+  fi
   for ((r=1; r<=ROUNDS; r++)); do
     if ((r % 2)); then
       printf 'etcd %d\nxetcd %d\n' "$r" "$r"
@@ -104,7 +118,10 @@ cp benchmarking/analyze_ab.py "$RESULTS_DIR/"
 {
   printf 'ROUNDS=%s SMOKE=%s W4_SAMPLES=%s W5_WRITE_RATE=%s\n' "$ROUNDS" "$SMOKE" "$W4_SAMPLES" "$W5_WRITE_RATE"
   printf 'GOMAXPROCS=%s GOMEMLIMIT=%s\n' "${GOMAXPROCS:-default}" "${GOMEMLIMIT:-default}"
-  echo 'Alternating backend order; fixed workload order; no excluded warmup.'
+  echo 'Alternating backend order; fixed workload order.'
+  if [[ $LIST_PILOT == 1 ]]; then
+    echo 'list-pilot-v1: 64 keys, 64 unmeasured warmup requests, 1000 measured requests.'
+  fi
   uname -srm
   go version
   go env GOOS GOARCH CGO_ENABLED
@@ -177,8 +194,13 @@ PY
     "${server[@]}" >"$RESULTS_DIR/$label-n$i.log" 2>&1 &
     PIDS+=($!)
   done
-  client=("$AB_BIN" --label="$label" --endpoints="$endpoints" --w4-samples="$W4_SAMPLES" --w5-write-rate="$W5_WRITE_RATE")
-  if [[ $SMOKE == 1 ]]; then client+=(--smoke); fi
+  client=("$AB_BIN" --label="$label" --endpoints="$endpoints")
+  if [[ $LIST_PILOT == 1 ]]; then
+    client+=(--list-pilot)
+  else
+    client+=(--w4-samples="$W4_SAMPLES" --w5-write-rate="$W5_WRITE_RATE")
+    if [[ $SMOKE == 1 ]]; then client+=(--smoke); fi
+  fi
   record_command "${client[@]}"
   "${client[@]}" >"$RESULTS_DIR/$label.json" 2>"$RESULTS_DIR/$label.log" || rc=$?
   for i in 1 2 3; do

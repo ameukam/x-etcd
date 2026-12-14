@@ -9,9 +9,39 @@ import (
 	"testing/synctest"
 	"time"
 
+	pb "github.com/ameukam/x-etcd/internal/api/etcdserverpb"
 	"github.com/ameukam/x-etcd/internal/api/mvccpb"
 	clientv3 "github.com/ameukam/x-etcd/internal/client"
 )
+
+func TestListPilotRejectsChangedSnapshot(t *testing.T) {
+	seed := pb.ResponseHeader{ClusterId: 7, MemberId: 2, Revision: 9, RaftTerm: 4}
+	pods := []pilotPod{{"a", "first"}, {"b", "second"}}
+	response := func() *clientv3.GetResponse {
+		header := seed
+		return &clientv3.GetResponse{Header: &header, Count: 2, Kvs: []*mvccpb.KeyValue{
+			{Key: []byte("a"), Value: []byte("first"), Version: 1, CreateRevision: 9, ModRevision: 9},
+			{Key: []byte("b"), Value: []byte("second"), Version: 1, CreateRevision: 9, ModRevision: 9},
+		}}
+	}
+	if err := checkPilotList(response(), &seed, pods); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*clientv3.GetResponse){
+		"stale value":  func(r *clientv3.GetResponse) { r.Kvs[1].Value = []byte("first") },
+		"duplicate":    func(r *clientv3.GetResponse) { r.Kvs[1] = r.Kvs[0] },
+		"truncated":    func(r *clientv3.GetResponse) { r.More = true },
+		"new term":     func(r *clientv3.GetResponse) { r.Header.RaftTerm++ },
+		"new revision": func(r *clientv3.GetResponse) { r.Header.Revision++ },
+		"prior write":  func(r *clientv3.GetResponse) { r.Kvs[0].Version++ },
+	} {
+		got := response()
+		change(got)
+		if err := checkPilotList(got, &seed, pods); err == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
 
 func TestListNearestRankAndRawOrder(t *testing.T) {
 	samples := []float64{90, 2, 1, 3, 4, 5, 6, 7, 8, 9}

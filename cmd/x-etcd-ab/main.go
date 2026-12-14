@@ -160,7 +160,27 @@ func run() int {
 	samples := flag.Int("w4-samples", 2000, "serial idle LIST attempts (minimum 1000 outside smoke mode)")
 	rate := flag.Int("w5-write-rate", 1000, "fixed offered CAS arrivals per second")
 	smoke := flag.Bool("smoke", false, "tiny fixtures and short windows for local checks only (default 3 idle LISTs)")
+	pilot := flag.Bool("list-pilot", false, "run only the fixed isolated LIST protocol on a fresh cluster")
 	flag.Parse()
+	if *pilot {
+		conflict := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "smoke" || f.Name == "w4-samples" || f.Name == "w5-write-rate" {
+				conflict = true
+			}
+		})
+		eps := strings.Split(*endpointsFlag, ",")
+		if conflict || len(eps) != 3 || flag.NArg() != 0 {
+			flag.Usage()
+			return 2
+		}
+		leader, follower := waitReady(eps)
+		if err := runListPilot(*label, leader, follower, eps); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
 
 	if *smoke {
 		explicit := false

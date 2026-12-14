@@ -44,6 +44,22 @@ class PairedEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_plan(root)
 
+    def test_isolated_pilot_requires_four_pairs_and_fixed_cpu_setting(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            schedule = ['etcd 1', 'xetcd 1', 'xetcd 2', 'etcd 2', 'etcd 3', 'xetcd 3', 'xetcd 4', 'etcd 4']
+            (root / 'plan.txt').write_text('list-pilot-v1\n' + '\n'.join(schedule))
+            (root / 'order.txt').write_text(''.join(f"2026-01-01T00:00:00Z {row.replace(' ', '-r')}\n"
+                                                    for row in schedule))
+            (root / 'environment.txt').write_text('GOMAXPROCS=40 GOMEMLIMIT=default\n')
+            with self.assertRaises(ValueError):
+                read_plan(root)
+            (root / 'environment.txt').write_text('GOMAXPROCS=4 GOMEMLIMIT=default\n')
+            self.assertEqual(read_plan(root), (4, False, 1000, None))
+            (root / 'plan.txt').write_text('list-pilot-v1\n' + '\n'.join(schedule[:4]))
+            with self.assertRaises(ValueError):
+                read_plan(root)
+
     def test_mixed_load_requires_the_entire_schedule(self):
         config = dict(w5_write_rate=32, w5_window_sec=1)
         w = dict(ops=32, attempts=32, offered=32, errors=0, overload=0, sec=2, window_sec=1,

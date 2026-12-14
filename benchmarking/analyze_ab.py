@@ -17,6 +17,7 @@
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 from statistics import median
 
@@ -31,9 +32,13 @@ def require(ok, message):
 
 def read_plan(root):
     header, *plan = (root / 'plan.txt').read_text().splitlines()
-    rounds, smoke, samples, rate = map(int, header.split())
-    require(1 <= rounds <= 30 and smoke in (0, 1) and 1 <= rate <= 1_000_000 and
-            samples >= (1 if smoke else 1000), 'invalid workload parameters')
+    if header == 'list-pilot-v1':
+        rounds, smoke, samples, rate = 4, 0, 1000, None
+        require('GOMAXPROCS=4 ' in (root / 'environment.txt').read_text(), 'incorrect pilot CPU setting')
+    else:
+        rounds, smoke, samples, rate = map(int, header.split())
+        require(1 <= rounds <= 30 and smoke in (0, 1) and 1 <= rate <= 1_000_000 and
+                samples >= (1 if smoke else 1000), 'invalid workload parameters')
     require(rounds % 2 == 0 or (smoke and rounds == 1), 'unbalanced round count')
     expected = [(backend, r) for r in range(1, rounds + 1)
                 for backend in (BACKENDS if r % 2 else BACKENDS[::-1])]
@@ -86,6 +91,8 @@ def paired_ratios(upstream, candidate):
 
 def analyze(root):
     rounds, smoke, samples, rate = read_plan(root)
+    pilot = rate is None
+    phases = ('W4',) if pilot else PHASES
     runs = {b: [] for b in BACKENDS}
     config = signature = None
     for i in range(1, rounds + 1):
@@ -95,16 +102,21 @@ def analyze(root):
             require(run['valid'] is True and run['label'] == label and run['leader'] and run['follower']
                     and run['leader'] != run['follower'], f'{label}: invalid cluster or run')
             c = run['config']
-            require(c['smoke'] is smoke and c['w4_samples'] == samples and c['w5_write_rate'] == rate
+            require(c['smoke'] is smoke and c['w4_samples'] == samples and c.get('w5_write_rate') == rate
                     and c['percentile'] == 'nearest_rank' and (config is None or c == config),
                     f'{label}: unmatched configuration')
             config = c
             ws = run['workloads']
             sig = [(w['name'], w['ops_unit'], w['latency']) for w in ws]
-            require(tuple(w['name'].split('_')[0] for w in ws) == PHASES and
+            if pilot:
+                require(c['profile'] == 'list-pilot-v1' and c['warmup'] == c['list_keys'] == 64
+                        and c['value_bytes'] > 0 and re.fullmatch('[a-f0-9]{64}', c['dataset_sha256'])
+                        and sig == [('W4_IsolatedList', 'completed_list', 'request_to_response')],
+                        f'{label}: incorrect isolated LIST workload')
+            require(tuple(w['name'].split('_')[0] for w in ws) == phases and
                     (signature is None or sig == signature), f'{label}: unmatched phase, unit or timing')
             signature = sig
-            for phase, w in zip(PHASES, ws, strict=True):
+            for phase, w in zip(phases, ws, strict=True):
                 try:
                     check_workload(phase, w, config)
                 except ValueError as exc:
@@ -112,10 +124,13 @@ def analyze(root):
             runs[backend].append(ws)
 
     # Do not print a partial comparison if a later pair is incomplete.
-    print('SMOKE ONLY' if smoke else 'Descriptive only; no causal inference.')
+    if pilot:
+        print(f"Isolated LIST pilot only: {config['value_bytes']} value bytes, dataset {config['dataset_sha256']}")
+    else:
+        print('SMOKE ONLY' if smoke else 'Descriptive only; no causal inference.')
     print(f'{rounds} paired rounds. First: etcd in odd rounds, xetcd in even rounds.')
     print('Within-round nearest rank. Ratios: xetcd/etcd; higher rate and lower p99 are better.')
-    for j, phase in enumerate(PHASES):
+    for j, phase in enumerate(phases):
         for backend, rows in runs.items():
             ws = [row[j] for row in rows]
             w = ws[0]
