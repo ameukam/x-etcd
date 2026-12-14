@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Command arena drives disposable three-voter loopback clusters only.
+// Command arena drives disposable loopback or isolated three-zone clusters.
 package main
 
 import (
@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/netip"
 	"os"
 	"slices"
@@ -132,8 +133,12 @@ func canary(mode string, eps []string, clients []*clientv3.Client, out *observat
 }
 
 func run(args []string, out *observation) error {
+	zonal := len(args) > 0 && args[0] == "zonal"
+	if zonal {
+		args = args[1:]
+	}
 	if len(args) < 2 {
-		return errors.New("expected mode and loopback endpoints")
+		return errors.New("expected mode and endpoints")
 	}
 	mode, eps := args[0], strings.Split(args[1], ",")
 	if len(eps) < 2 || len(eps) > 3 {
@@ -141,8 +146,12 @@ func run(args []string, out *observation) error {
 	}
 	for i, ep := range eps {
 		addr, err := netip.ParseAddrPort(ep)
-		if err != nil || addr.Addr().String() != "127.0.0.1" || addr.Port() == 0 || ep != addr.String() || slices.Contains(eps[:i], ep) {
-			return errors.New("expected distinct IPv4 loopback endpoints")
+		allowed := addr.Addr().String() == "127.0.0.1"
+		if zonal {
+			allowed = slices.Contains(voters, ep)
+		}
+		if err != nil || !allowed || addr.Port() == 0 || ep != addr.String() || slices.Contains(eps[:i], ep) {
+			return errors.New("expected distinct endpoints in the selected fixture")
 		}
 	}
 	clients := make([]*clientv3.Client, len(eps))
@@ -156,6 +165,27 @@ func run(args []string, out *observation) error {
 	out.Result = make(map[string]any)
 	var err error
 	switch {
+	case zonal && mode == "renew" && len(args) == 2 && len(eps) == 3:
+		return renewIndex(clients[slices.Index(eps, out.Leader)], out)
+	case zonal && mode == "resolve" && len(args) == 2 && len(eps) == 3:
+		return resolveMinority(clients, out)
+	case zonal && mode == "sustain" && len(args) == 2 && len(eps) == 3:
+		out.Result, err = runGrid(out.Leader, 256, 6500, 60)
+	case zonal && mode == "shift" && len(args) == 3 && len(eps) == 3:
+		size, _ := strconv.Atoi(args[2])
+		if size != 20480 && size != 102400 {
+			return errors.New("unknown displacement")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		extra := make([]byte, size)
+		_, _ = rand.NewChaCha8([32]byte{1}).Read(extra)
+		extra[0] = 255
+		if _, err := clients[slices.Index(eps, out.Leader)].Put(ctx, "/extra", string(extra)); err != nil {
+			return err
+		}
+		out.Result, err = runSizes(out.Leader, size)
+		out.Result["bytes"] = out.Result["bytes"].(int64) + int64(size)
 	case mode == "ready" && len(args) == 2:
 		return nil
 	case (mode == "seed" || mode == "verify" || mode == "check") && len(args) == 2:
@@ -163,7 +193,7 @@ func run(args []string, out *observation) error {
 	case mode == "pressure" && len(args) == 4 && len(eps) == 3:
 		width, _ := strconv.Atoi(args[2])
 		rate, _ := strconv.Atoi(args[3])
-		out.Result, err = runGrid(out.Leader, width, rate)
+		out.Result, err = runGrid(out.Leader, width, rate, gridSeconds)
 	case mode == "sizes" && len(args) == 3 && len(eps) == 3:
 		size, _ := strconv.Atoi(args[2])
 		if !slices.Contains([]int{256, 2048, 20480, 102400}, size) {
@@ -178,7 +208,14 @@ func run(args []string, out *observation) error {
 
 func main() {
 	var out observation
-	if err := run(os.Args[1:], &out); err != nil {
+	args := os.Args[1:]
+	var err error
+	if len(args) == 3 && args[0] == "zonal" && args[1] == "minority" {
+		err = minority(args[2], &out)
+	} else {
+		err = run(args, &out)
+	}
+	if err != nil {
 		out.Error = err.Error()
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {

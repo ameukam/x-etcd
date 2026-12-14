@@ -155,7 +155,7 @@ func gridSummarize(out map[string]any, prefix string, trace []gridSample, rate i
 	if prefix == "" {
 		dispatch, rpc = make([]int64, 0, len(trace)), make([]int64, 0, len(trace))
 	}
-	var seconds [gridSeconds]map[string]int64
+	seconds := make([]map[string]int64, len(trace)/rate)
 	failed := 0
 	for sec := range seconds {
 		start, errs := len(arrival), 0
@@ -196,7 +196,7 @@ func gridSummarize(out map[string]any, prefix string, trace []gridSample, rate i
 	return len(arrival)
 }
 
-func runGrid(leader string, width, rate int) (map[string]any, error) {
+func runGrid(leader string, width, rate, seconds int) (map[string]any, error) {
 	out := map[string]any{"bytes": 0, "audited": 0}
 	if width <= 0 || gridKeys%width != 0 || rate <= 0 || rate > 12000 {
 		return out, fmt.Errorf("invalid pressure width=%d rate=%d", width, rate)
@@ -229,8 +229,8 @@ func runGrid(leader string, width, rate int) (map[string]any, error) {
 		return out, fmt.Errorf("seed audit: %w", err)
 	}
 
-	writes := make([]gridSample, gridSeconds*rate)
-	lists := make([]gridSample, gridSeconds*gridListRate)
+	writes := make([]gridSample, seconds*rate)
+	lists := make([]gridSample, seconds*gridListRate)
 	workerErrs := make([]error, width)
 	var listErr error
 	var wg sync.WaitGroup
@@ -249,7 +249,7 @@ func runGrid(leader string, width, rate int) (map[string]any, error) {
 			return gridRead(reader, gridPodPath, pods, nil)
 		})
 	})
-	time.Sleep(time.Until(start.Add(gridSeconds * time.Second)))
+	time.Sleep(time.Until(start.Add(time.Duration(seconds) * time.Second)))
 	wg.Wait()
 	out["elapsed_us"] = gridUS(time.Since(start))
 	ok := gridSummarize(out, "", writes, rate)
