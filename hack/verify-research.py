@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check x-etcd's research tables and optionally run their local Go probes."""
+"""Check research tables and optionally run their local TLC and Go probes."""
 
 import argparse
 import json
@@ -22,6 +22,8 @@ import re
 from statistics import median
 import subprocess
 import sys
+
+import recovery
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKLOADS = {'W1', 'W2', 'W3a', 'W3b', 'W4', 'W5a', 'W5b', 'W6a', 'W6b'}
@@ -103,7 +105,8 @@ def check_tables(journal):
 
 
 def required_tests():
-    for page in ('README.md', 'CONTRIBUTING.md', 'docs/architecture.md'):
+    recovery.check_profiles()
+    for page in ('README.md', 'CONTRIBUTING.md', 'docs/architecture.md', 'docs/model/README.md'):
         rows(ROOT / page)
     journal = rows(ROOT / 'docs/journal.md')
     claims = [row[0].strip('*') for row in journal if row[0].startswith('**I')]
@@ -111,15 +114,16 @@ def required_tests():
     check_tables(journal)
     covered, tests = set(), set()
     for row in rows(ROOT / 'docs/research.md'):
-        if not re.fullmatch('[IC][0-9]+', row[0]):
+        if not re.fullmatch('[ICM][0-9]+', row[0]):
             continue
         require(len(row) == 4 and row[3] and row[0] not in covered, f'incomplete or duplicate {row[0]}')
         covered.add(row[0])
-        require(row[1] in {'mvcc', 'server', 'internal/api/etcdserverpb'}, f'unknown package: {row[1]}')
+        require(row[1] in {'mvcc', 'server', 'internal/api/etcdserverpb', 'cmd/x-etcd-ab'}, f'unknown package: {row[1]}')
         for name in row[2].split(', '):
             require(re.fullmatch(r'`Test\w+`', name), f'{row[0]}: invalid probe {name}')
             tests.add((row[1], name.strip('`')))
-    require(covered == INVARIANTS | {'C1', 'C2'}, 'incomplete research evidence matrix')
+    require(covered == INVARIANTS | {'C1', 'C2', 'C3', 'C4', 'M4', 'M5', 'M6'},
+            'incomplete research evidence matrix')
     print(f'Checked I1–I8, 36 historical rows and {len(tests)} required test names.', flush=True)
     return tests
 
@@ -148,6 +152,7 @@ if __name__ == '__main__':
     try:
         probes = required_tests()
         if args.run:
+            recovery.replay(args.run.parent)
             run_tests(probes, args.run)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(f'Research validation failed: {error}')

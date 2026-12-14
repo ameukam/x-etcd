@@ -112,6 +112,115 @@ func (f *failOnNthBatchBackend) Batch(ops []storage.WriteOp) error {
 	return f.Backend.Batch(ops)
 }
 
+// Probe the actual MVCC keyspace and applied marker with the same oracle
+// before the power cut, on the raw cut image and after isolated replay.
+func checkReplayState(t *testing.T, be storage.Backend, wantRecords int) uint64 {
+	t.Helper()
+	count := 0
+	if err := be.Scan([]byte("m/"), []byte("m0"), 0, func(_, _ []byte) bool {
+		count++
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if count != wantRecords {
+		t.Fatalf("found %d persisted MVCC records, want %d", count, wantRecords)
+	}
+	raw, found, err := be.Get(keyRaftApplied)
+	if err != nil || !found || len(raw) != 8 {
+		t.Fatalf("read applied marker: found=%v data=%x err=%v", found, raw, err)
+	}
+	applied := binary.LittleEndian.Uint64(raw)
+	t.Logf("MVCC records=%d r/applied=%d", count, applied)
+	return applied
+}
+
+func TestRaftReplayDoesNotCompleteNewRequest(t *testing.T) {
+	// Stop at the transport boundary. Both requests are the first request
+	// on member 1, but only the second invocation is still waiting.
+	newNode := func() *raftNode {
+		be := storage.NewMemory()
+		store, err := mvcc.Open(be)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &raftNode{
+			id:      1,
+			server:  &Server{backend: be, store: store},
+			pending: make(map[requestID]chan applyResult),
+			propCh:  make(chan propReq),
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	submit := func(ctx context.Context, rn *raftNode, key string) ([]byte, <-chan applyResult) {
+		t.Helper()
+		payload, err := wire.Marshal(&pb.PutRequest{Key: []byte(key), Value: []byte("value")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan applyResult, 1)
+		go func() {
+			res, err := rn.propose(ctx, raftOpPut, payload)
+			res.err = err
+			done <- res
+		}()
+		select {
+		case p := <-rn.propCh:
+			p.err <- nil
+			return p.raw, done
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return nil, nil
+		}
+	}
+
+	before, stop := context.WithCancel(ctx)
+	old, abandoned := submit(before, newNode(), "old")
+	stop()
+	if res := <-abandoned; !errors.Is(res.err, context.Canceled) {
+		t.Fatalf("old caller: %v", res.err)
+	}
+	restarted := newNode()
+	current, result := submit(ctx, restarted, "new")
+	// First replay the old committed Put, then commit the new one. The
+	// returned revision must name the new value, never the older result.
+	for i, data := range [][]byte{old, current} {
+		entry := &raftpb.Entry{Index: proto.Uint64(uint64(i + 1)), Type: raftpb.EntryNormal.Enum(), Data: data}
+		if !restarted.applyCommittedEntries([]*raftpb.Entry{entry}) {
+			t.Fatalf("could not apply entry %d", i+1)
+		}
+	}
+	res := <-result
+	got, _, err := restarted.server.store.Range(&pb.RangeRequest{Key: []byte("new")})
+	if err != nil || len(got.Kvs) != 1 || res.err != nil {
+		t.Fatalf("new Put: %v, stored value: %+v, read error: %v", res.err, got, err)
+	}
+	if res.rev != got.Kvs[0].ModRevision {
+		t.Fatalf("new Put response revision %d does not identify its write at revision %d", res.rev, got.Kvs[0].ModRevision)
+	}
+}
+
+func TestRaftCommandReplayCompatibility(t *testing.T) {
+	payload, err := wire.Marshal(&pb.PutRequest{Key: []byte("k"), Value: []byte("v")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The old decoder sees the v1 envelope and skips the token field.
+	current := encodeRaftCommand(requestID{42}, raftOpPut, payload)
+	var put pb.PutRequest
+	if err := wire.Unmarshal(current[10:], &put); err != nil || string(put.Key) != "k" || string(put.Value) != "v" {
+		t.Fatalf("old decoder did not recover the original Put: %v, %v", put, err)
+	}
+	legacy := append([]byte{1, 1, 0, 0, 1, 0, 0, 0, 0, 1}, payload...)
+	for _, raw := range [][]byte{legacy, []byte(`{"id":42,"kind":1,"payload":"CgFrEgF2"}`)} {
+		cmd, err := decodeRaftCommand(raw)
+		if err != nil || cmd.Request != (requestID{}) || cmd.Kind != raftOpPut || !bytes.Equal(cmd.Payload, payload) {
+			t.Fatalf("legacy command acquired a live token or changed payload: %+v, %v", cmd, err)
+		}
+	}
+}
+
 func TestApplyBatchedEntryNoPrematureAppliedIndex(t *testing.T) {
 	// Build a mixed batch entry at index 7: [Put /a, LeaseGrant id=5, Put /b].
 	// Inject a backend failure on the 2nd Batch call (LeaseGrant).
@@ -127,15 +236,15 @@ func TestApplyBatchedEntryNoPrematureAppliedIndex(t *testing.T) {
 		t.Fatalf("newLeaseManager: %v", err)
 	}
 	srv.leases = lm
-	rn := &raftNode{server: srv, pending: make(map[uint64]chan applyResult)}
+	rn := &raftNode{server: srv, pending: make(map[requestID]chan applyResult)}
 
 	p1, _ := wire.Marshal(&pb.PutRequest{Key: []byte("/a"), Value: []byte("1")})
 	lg, _ := wire.Marshal(&pb.LeaseGrantRequest{ID: 5, TTL: 30})
 	p2, _ := wire.Marshal(&pb.PutRequest{Key: []byte("/b"), Value: []byte("2")})
 	batchPayload := encodeRaftBatch([][]byte{
-		encodeRaftCommand(1, raftOpPut, p1),
-		encodeRaftCommand(2, raftOpLeaseGrant, lg),
-		encodeRaftCommand(3, raftOpPut, p2),
+		encodeRaftCommand(requestID{1}, raftOpPut, p1),
+		encodeRaftCommand(requestID{2}, raftOpLeaseGrant, lg),
+		encodeRaftCommand(requestID{3}, raftOpPut, p2),
 	})
 	idx := uint64(7)
 	ent := &raftpb.Entry{Index: &idx, Type: raftpb.EntryNormal.Enum(), Data: batchPayload}
@@ -628,13 +737,13 @@ func TestRaftSnappyEntryDecodeAndCorruptHalt(t *testing.T) {
 		t.Fatalf("mvcc.Open: %v", err)
 	}
 	srv := &Server{backend: mem, store: st}
-	rn := &raftNode{server: srv, pending: make(map[uint64]chan applyResult)}
+	rn := &raftNode{server: srv, pending: make(map[requestID]chan applyResult)}
 
 	p1, _ := wire.Marshal(&pb.PutRequest{Key: []byte("/snappy/k1"), Value: bytes.Repeat([]byte("a"), 1024)})
 	p2, _ := wire.Marshal(&pb.PutRequest{Key: []byte("/snappy/k2"), Value: bytes.Repeat([]byte("b"), 1024)})
 	rawBatch := encodeRaftBatch([][]byte{
-		encodeRaftCommand(1, raftOpPut, p1),
-		encodeRaftCommand(2, raftOpPut, p2),
+		encodeRaftCommand(requestID{1}, raftOpPut, p1),
+		encodeRaftCommand(requestID{2}, raftOpPut, p2),
 	})
 	comp := append([]byte{raftCmdSnappyMagic}, snappy.Encode(nil, rawBatch)...)
 
@@ -992,7 +1101,7 @@ func TestRaftWALSyncOffsetAndStalePebbleRecovery(t *testing.T) {
 		Data: snapBuf.Bytes(),
 	}
 	p31, _ := wire.Marshal(&pb.PutRequest{Key: []byte("/wal-snap/k2"), Value: []byte("post-snap-31")})
-	ent31 := &raftpb.Entry{Index: proto.Uint64(31), Term: proto.Uint64(2), Type: raftpb.EntryNormal.Enum(), Data: encodeRaftCommand(31, raftOpPut, p31)}
+	ent31 := &raftpb.Entry{Index: proto.Uint64(31), Term: proto.Uint64(2), Type: raftpb.EntryNormal.Enum(), Data: encodeRaftCommand(requestID{31}, raftOpPut, p31)}
 	hs31 := &raftpb.HardState{Term: proto.Uint64(2), Vote: proto.Uint64(1), Commit: proto.Uint64(31)}
 	if err := nw.Save(walSnap, []*raftpb.Entry{ent31}, hs31, true); err != nil {
 		t.Fatalf("nw.Save: %v", err)

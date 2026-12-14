@@ -30,10 +30,11 @@ type storedMember struct {
 }
 
 type clusterCommand struct {
-	Op        string   `json:"op"`
-	ID        uint64   `json:"id"`
-	PeerURLs  []string `json:"peer_urls,omitempty"`
-	IsLearner bool     `json:"is_learner,omitempty"`
+	Op        string    `json:"op"`
+	ID        uint64    `json:"id"`
+	PeerURLs  []string  `json:"peer_urls,omitempty"`
+	IsLearner bool      `json:"is_learner,omitempty"`
+	Request   requestID `json:"request,omitzero"`
 }
 
 type membership struct {
@@ -209,23 +210,24 @@ func (m *membership) list() []*pb.Member {
 
 func (s *Server) execCluster(ctx context.Context, cmd clusterCommand) (*pb.Member, error) {
 	if s.raft != nil {
-		raw, err := json.Marshal(cmd)
-		if err != nil {
-			return nil, err
-		}
 		var res applyResult
+		var err error
 		switch cmd.Op {
 		case "add":
 			ccType := raftpb.ConfChangeAddNode
 			if cmd.IsLearner {
 				ccType = raftpb.ConfChangeAddLearnerNode
 			}
-			res, err = s.raft.proposeConfChange(ctx, ccType, cmd.ID, raw)
+			res, err = s.raft.proposeConfChange(ctx, ccType, cmd)
 		case "promote":
-			res, err = s.raft.proposeConfChange(ctx, raftpb.ConfChangeAddNode, cmd.ID, raw)
+			res, err = s.raft.proposeConfChange(ctx, raftpb.ConfChangeAddNode, cmd)
 		case "remove":
-			res, err = s.raft.proposeConfChange(ctx, raftpb.ConfChangeRemoveNode, cmd.ID, raw)
+			res, err = s.raft.proposeConfChange(ctx, raftpb.ConfChangeRemoveNode, cmd)
 		default:
+			raw, marshalErr := json.Marshal(cmd)
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
 			res, err = s.raft.propose(ctx, raftOpCluster, raw)
 		}
 		if err != nil {

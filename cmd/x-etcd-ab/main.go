@@ -4,13 +4,12 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"math/rand/v2"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,41 +19,64 @@ import (
 )
 
 type WorkloadResult struct {
-	Name   string  `json:"name"`
-	Ops    int64   `json:"ops"`
-	Errors int64   `json:"errors"`
-	Sec    float64 `json:"sec"`
-	OpsSec float64 `json:"ops_sec"`
-	P50Ms  float64 `json:"p50_ms"`
-	P95Ms  float64 `json:"p95_ms"`
-	P99Ms  float64 `json:"p99_ms"`
-	Extra  string  `json:"extra,omitempty"`
+	Name      string      `json:"name"`
+	Unit      string      `json:"ops_unit"`
+	Latency   string      `json:"latency"`
+	Ops       int64       `json:"ops"`
+	Attempts  int64       `json:"attempts,omitempty"`
+	Errors    int64       `json:"errors"`
+	Sec       float64     `json:"sec"`
+	OpsSec    float64     `json:"ops_sec"`
+	P50Ms     float64     `json:"p50_ms"`
+	P95Ms     float64     `json:"p95_ms"`
+	P99Ms     float64     `json:"p99_ms"`
+	SamplesMs []float64   `json:"samples_ms,omitempty"`
+	WindowSec float64     `json:"window_sec,omitempty"`
+	Offered   int64       `json:"offered,omitempty"`
+	Overload  int64       `json:"overload"`
+	MaxLagMs  float64     `json:"max_start_lag_ms,omitempty"`
+	Watch     *watchStats `json:"watch,omitempty"`
 }
 
-func pct(sorted []float64, p float64) float64 {
+func (r WorkloadResult) valid() bool {
+	return r.Ops > 0 && r.Sec > 0 && r.Errors == 0 && r.Overload == 0 &&
+		(r.Offered == 0 || r.Ops == r.Offered) &&
+		(r.Watch == nil || (!r.Watch.TimedOut && r.Ops == r.Watch.Expected))
+}
+
+// Nearest rank: the ceil(p*N/100)-th observation, with ranks starting at 1.
+func pct(sorted []float64, p int) float64 {
 	if len(sorted) == 0 {
 		return 0
 	}
-	idx := min(max(int(float64(len(sorted)-1)*p), 0), len(sorted)-1)
-	return sorted[idx]
+	return sorted[(len(sorted)*p-1)/100]
 }
 
-func summarize(name string, lats []float64, errs int64, dur time.Duration, extra string) WorkloadResult {
-	sort.Float64s(lats)
+func summarize(name string, lats []float64, errs int64, dur time.Duration) WorkloadResult {
+	slices.Sort(lats)
 	sec := dur.Seconds()
 	ops := int64(len(lats))
-	fmt.Fprintf(os.Stderr, "[PHASE] %s ops=%d err=%d p99=%.2fms\n", name, ops, errs, pct(lats, 0.99))
 	return WorkloadResult{
-		Name:   name,
-		Ops:    ops,
-		Errors: errs,
-		Sec:    sec,
-		OpsSec: float64(ops) / sec,
-		P50Ms:  pct(lats, 0.50),
-		P95Ms:  pct(lats, 0.95),
-		P99Ms:  pct(lats, 0.99),
-		Extra:  extra,
+		Name:     name,
+		Unit:     "successful_request",
+		Latency:  "request_to_response",
+		Ops:      ops,
+		Attempts: ops + errs,
+		Errors:   errs,
+		Sec:      sec,
+		OpsSec:   float64(ops) / sec,
+		P50Ms:    pct(lats, 50),
+		P95Ms:    pct(lats, 95),
+		P99Ms:    pct(lats, 99),
 	}
+}
+
+func idleListResult(samples []float64, scheduled int, elapsed time.Duration) WorkloadResult {
+	// Keep acquisition order, not just order statistics, for block resampling.
+	r := summarize("W4_List_Idle", slices.Clone(samples), int64(scheduled-len(samples)), elapsed)
+	r.SamplesMs = samples
+	r.Unit = "completed_list"
+	return r
 }
 
 func realisticPodJSON(seed uint64, targetBytes int) string {
@@ -90,21 +112,27 @@ func makeClient(ep string) *clientv3.Client {
 func waitReady(eps []string) (leaderEP, followerEP string) {
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
+		leaderEP, followerEP = "", ""
+		var leader uint64
+		ready := true
 		for _, ep := range eps {
 			cli := makeClient(ep)
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			st, err := cli.Status(ctx, ep)
 			cancel()
 			_ = cli.Close()
-			if err == nil && st.Leader != 0 {
-				if st.Header != nil && st.Leader == st.Header.MemberId {
-					leaderEP = ep
-				} else if followerEP == "" {
-					followerEP = ep
-				}
+			if err != nil || st.Header == nil || st.Leader == 0 || (leader != 0 && st.Leader != leader) {
+				ready = false
+				continue
+			}
+			leader = st.Leader
+			if leader == st.Header.MemberId {
+				leaderEP = ep
+			} else if followerEP == "" {
+				followerEP = ep
 			}
 		}
-		if leaderEP != "" && (len(eps) == 1 || followerEP != "") {
+		if ready && leaderEP != "" && (len(eps) == 1 || followerEP != "") {
 			return leaderEP, followerEP
 		}
 		time.Sleep(150 * time.Millisecond)
@@ -122,115 +150,34 @@ func closeAll(conns []*clientv3.Client) {
 	}
 }
 
-func runWatchBench(name, prefix, leaderEP string, leaderConns []*clientv3.Client, numWatchers, numConns, numPuts, writers int) WorkloadResult {
-	gctx, gcancel := context.WithTimeout(context.Background(), 5*time.Second)
-	gr, err := leaderConns[0].Get(gctx, "/registry/watch-anchor")
-	gcancel()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "watch anchor get: %v\n", err)
-		os.Exit(1)
-	}
-	startRev := gr.Header.Revision + 1
-
-	wConns := make([]*clientv3.Client, numConns)
-	for i := range numConns {
-		wConns[i] = makeClient(leaderEP)
-	}
-	defer closeAll(wConns)
-	wctx, wcancel := context.WithCancel(context.Background())
-	defer wcancel()
-
-	var readyWG, recvWG sync.WaitGroup
-	sampleLats := make([][]float64, numWatchers)
-	var recvTotal, recvErrs atomic.Int64
-	for i := range numWatchers {
-		readyWG.Add(1)
-		recvWG.Add(1)
-		go func(idx int) {
-			defer recvWG.Done()
-			ch := wConns[idx%numConns].Watch(wctx, prefix, clientv3.WithPrefix(), clientv3.WithRev(startRev))
-			readyWG.Done()
-			var lats []float64
-			if idx%10 == 0 {
-				lats = make([]float64, 0, numPuts)
-			}
-			seen := 0
-			for resp := range ch {
-				if resp.Canceled {
-					recvErrs.Add(1)
-					return
-				}
-				now := time.Now().UnixNano()
-				for _, ev := range resp.Events {
-					seen++
-					recvTotal.Add(1)
-					if lats != nil && len(ev.Kv.Value) >= 8 {
-						sent := int64(binary.LittleEndian.Uint64(ev.Kv.Value[:8]))
-						lats = append(lats, float64(now-sent)/1e6)
-					}
-				}
-				if seen >= numPuts {
-					sampleLats[idx] = lats
-					return
-				}
-			}
-		}(i)
-	}
-	readyWG.Wait()
-	time.Sleep(200 * time.Millisecond)
-
-	t0 := time.Now()
-	perW := numPuts / writers
-	var pwg sync.WaitGroup
-	for w := range writers {
-		pwg.Add(1)
-		go func(w int) {
-			defer pwg.Done()
-			var buf [256]byte
-			cli := leaderConns[w%len(leaderConns)]
-			for i := range perW {
-				id := w*perW + i
-				binary.LittleEndian.PutUint64(buf[:8], uint64(time.Now().UnixNano()))
-				pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_, perr := cli.Put(pctx, fmt.Sprintf("%sk-%05d", prefix, id), string(buf[:]))
-				pcancel()
-				if perr != nil {
-					recvErrs.Add(1)
-				}
-			}
-		}(w)
-	}
-	pwg.Wait()
-	doneCh := make(chan struct{})
-	go func() {
-		recvWG.Wait()
-		close(doneCh)
-	}()
-	select {
-	case <-doneCh:
-	case <-time.After(15 * time.Second):
-		recvErrs.Add(1)
-	}
-	elapsed := time.Since(t0)
-	wcancel()
-	var all []float64
-	for _, s := range sampleLats {
-		all = append(all, s...)
-	}
-	res := summarize(name, all, recvErrs.Load(), elapsed, fmt.Sprintf("deliveries=%d", recvTotal.Load()))
-	res.Ops = recvTotal.Load()
-	res.OpsSec = float64(recvTotal.Load()) / elapsed.Seconds()
-	return res
+func main() {
+	os.Exit(run())
 }
 
-func main() {
+func run() int {
 	endpointsFlag := flag.String("endpoints", "", "comma-separated client endpoints")
 	label := flag.String("label", "target", "run label")
+	samples := flag.Int("w4-samples", 2000, "serial idle LIST attempts (minimum 1000 outside smoke mode)")
+	rate := flag.Int("w5-write-rate", 1000, "fixed offered CAS arrivals per second")
+	smoke := flag.Bool("smoke", false, "tiny fixtures and short windows for local checks only (default 3 idle LISTs)")
 	flag.Parse()
 
-	if *endpointsFlag == "" {
-		fmt.Fprintln(os.Stderr, "--endpoints is required")
-		os.Exit(2)
+	if *smoke {
+		explicit := false
+		flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "w4-samples" })
+		if !explicit {
+			*samples = 3
+		}
+	}
+	if *endpointsFlag == "" || flag.NArg() != 0 || *samples < 1 || (!*smoke && *samples < 1000) || *rate < 1 || *rate > 1_000_000 {
+		flag.Usage()
+		return 2
+	}
+	writeDur, readDur, mixedDur := 6*time.Second, 4*time.Second, 8*time.Second
+	listKeys, seqWatchers, seqPuts, concWatchers, concPuts := 10000, 500, 500, 1000, 1600
+	if *smoke {
+		writeDur, readDur, mixedDur = 100*time.Millisecond, 100*time.Millisecond, time.Second
+		listKeys, seqWatchers, seqPuts, concWatchers, concPuts = 100, 10, 8, 20, 32
 	}
 	eps := strings.Split(*endpointsFlag, ",")
 	leaderEP, followerEP := waitReady(eps)
@@ -270,7 +217,7 @@ func main() {
 	}
 	{
 		const workers = 64
-		const dur = 6 * time.Second
+		dur := writeDur
 		vals := make([]string, workers)
 		for w := range workers {
 			vals[w] = realisticPodJSON(uint64(10000+w), 256)
@@ -324,12 +271,12 @@ func main() {
 		for _, s := range perWorker {
 			all = append(all, s...)
 		}
-		results = append(results, summarize("W1_LeaseCAS_256B_64w", all, errs.Load(), elapsed, ""))
+		results = append(results, summarize("W1_LeaseCAS_256B_64w", all, errs.Load(), elapsed))
 	}
 
 	{
 		const workers = 32
-		const dur = 6 * time.Second
+		dur := writeDur
 		payloads := make([]string, workers)
 		for w := range workers {
 			payloads[w] = realisticPodJSON(uint64(20000+w), 20*1024)
@@ -375,7 +322,7 @@ func main() {
 		for _, s := range perWorker {
 			all = append(all, s...)
 		}
-		results = append(results, summarize("W2_PodPut_20KB_32w", all, errs.Load(), elapsed, ""))
+		results = append(results, summarize("W2_PodPut_20KB_32w", all, errs.Load(), elapsed))
 	}
 
 	runPointGet := func(name, targetEP string) {
@@ -385,7 +332,7 @@ func main() {
 		}
 		defer closeAll(conns)
 		const workers = 64
-		const dur = 4 * time.Second
+		dur := readDur
 		perWorker := make([][]float64, workers)
 		var errs atomic.Int64
 		stop := make(chan struct{})
@@ -427,14 +374,13 @@ func main() {
 		for _, s := range perWorker {
 			all = append(all, s...)
 		}
-		results = append(results, summarize(name, all, errs.Load(), elapsed, ""))
+		results = append(results, summarize(name, all, errs.Load(), elapsed))
 	}
 	runPointGet("W3a_LinearGet_Leader_64w", leaderEP)
 	if followerEP != "" {
 		runPointGet("W3b_LinearGet_Follower_64w", followerEP)
 	}
 
-	const listKeys = 10000
 	{
 		var swg sync.WaitGroup
 		for w := range 32 {
@@ -456,127 +402,52 @@ func main() {
 		swg.Wait()
 	}
 
-	{
-		const iters = 10
-		lats := make([]float64, 0, iters)
-		var errs int64
-		cli := leaderConns[0]
-		t0 := time.Now()
-		for range iters {
-			s := time.Now()
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			gr, err := cli.Get(ctx, "/registry/pods/default/", clientv3.WithPrefix())
-			cancel()
-			if err != nil || len(gr.Kvs) != listKeys {
-				errs++
-			} else {
-				lats = append(lats, float64(time.Since(s).Microseconds())/1000.0)
-			}
+	lats := make([]float64, 0, *samples)
+	t0 := time.Now()
+	for range *samples {
+		if ms, ok := listPods(leaderConns[0], listKeys); ok {
+			lats = append(lats, ms)
 		}
-		results = append(results, summarize("W4_List10k_20MB_Idle", lats, errs, time.Since(t0), ""))
 	}
+	results = append(results, idleListResult(lats, *samples, time.Since(t0)))
+	writes, lists := runMixed(leaderEP, leaderConns, leaseRevs, listKeys, *rate, mixedDur)
+	results = append(results, writes, lists)
+	results = append(results, runWatchBench("W6a_WatchFanout_seq", "/registry/fanout-seq/", leaderEP, leaderConns, seqWatchers, 10, seqPuts, 1))
+	results = append(results, runWatchBench("W6b_WatchFanout_concurrent", "/registry/fanout-conc/", leaderEP, leaderConns, concWatchers, 10, concPuts, 16))
 
-	{
-		const writeWorkers = 32
-		const listWorkers = 2
-		const dur = 8 * time.Second
-		vals := make([]string, writeWorkers)
-		for w := range writeWorkers {
-			vals[w] = realisticPodJSON(uint64(70000+w), 256)
+	valid := true
+	for _, r := range results {
+		fmt.Fprintf(os.Stderr, "[PHASE] %s %s=%d err=%d %s_p99=%.3fms",
+			r.Name, r.Unit, r.Ops, r.Errors, r.Latency, r.P99Ms)
+		if r.Offered > 0 {
+			fmt.Fprintf(os.Stderr, " offered=%d overload=%d", r.Offered, r.Overload)
 		}
-		writeLats := make([][]float64, writeWorkers)
-		listLats := make([][]float64, listWorkers)
-		var writeErrs, listErrs atomic.Int64
-		stop := make(chan struct{})
-		t0 := time.Now()
-		var wg sync.WaitGroup
-		for w := range writeWorkers {
-			wg.Add(1)
-			go func(w int) {
-				defer wg.Done()
-				cli := leaderConns[w%connPool]
-				lats := make([]float64, 0, 2048)
-				keyIdx := w
-				for {
-					select {
-					case <-stop:
-						writeLats[w] = lats
-						return
-					default:
-					}
-					k := fmt.Sprintf("/registry/leases/kube-node-lease/node-%04d", keyIdx)
-					rev := leaseRevs[keyIdx]
-					s := time.Now()
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					tr, err := cli.Txn(ctx).
-						If(clientv3.Compare(clientv3.ModRevision(k), "=", rev)).
-						Then(clientv3.OpPut(k, vals[w])).
-						Commit()
-					cancel()
-					if err != nil || !tr.Succeeded {
-						writeErrs.Add(1)
-					} else {
-						leaseRevs[keyIdx] = tr.Header.Revision
-						lats = append(lats, float64(time.Since(s).Microseconds())/1000.0)
-					}
-					keyIdx += writeWorkers
-					if keyIdx >= leaseKeys {
-						keyIdx = w
-					}
-				}
-			}(w)
+		if r.Watch == nil {
+			fmt.Fprintf(os.Stderr, " attempts=%d", r.Attempts)
+		} else {
+			fmt.Fprintf(os.Stderr, " expected=%d incomplete=%d timeout=%t", r.Watch.Expected, r.Watch.Incomplete, r.Watch.TimedOut)
 		}
-		for r := range listWorkers {
-			wg.Add(1)
-			go func(r int) {
-				defer wg.Done()
-				cli := makeClient(leaderEP)
-				defer cli.Close()
-				lats := make([]float64, 0, 64)
-				for {
-					select {
-					case <-stop:
-						listLats[r] = lats
-						return
-					default:
-					}
-					s := time.Now()
-					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					gr, err := cli.Get(ctx, "/registry/pods/default/", clientv3.WithPrefix())
-					cancel()
-					if err != nil || len(gr.Kvs) != listKeys {
-						listErrs.Add(1)
-					} else {
-						lats = append(lats, float64(time.Since(s).Microseconds())/1000.0)
-					}
-				}
-			}(r)
-		}
-		time.Sleep(dur)
-		close(stop)
-		wg.Wait()
-		elapsed := time.Since(t0)
-		var allW, allL []float64
-		for _, s := range writeLats {
-			allW = append(allW, s...)
-		}
-		for _, s := range listLats {
-			allL = append(allL, s...)
-		}
-		results = append(results, summarize("W5a_MixedChurn_CAS_32w", allW, writeErrs.Load(), elapsed, ""))
-		results = append(results, summarize("W5b_MixedChurn_List10k_2w", allL, listErrs.Load(), elapsed, ""))
+		fmt.Fprintln(os.Stderr)
+		valid = valid && r.valid()
 	}
-
-	results = append(results, runWatchBench("W6a_WatchFanout_500w_seq", "/registry/fanout-seq/", leaderEP, leaderConns, 500, 10, 500, 1))
-	results = append(results, runWatchBench("W6b_WatchFanout_1000w_16w", "/registry/fanout-conc/", leaderEP, leaderConns, 1000, 10, 1600, 16))
-
 	out := map[string]any{
-		"label":     *label,
-		"leader":    leaderEP,
-		"follower":  followerEP,
-		"workloads": results,
+		"label": *label, "leader": leaderEP, "follower": followerEP, "endpoints": eps,
+		"valid": valid, "workloads": results,
+		"config": map[string]any{
+			"smoke": *smoke, "percentile": "nearest_rank", "list_keys": listKeys,
+			"write_sec": writeDur.Seconds(), "read_sec": readDur.Seconds(),
+			"w4_samples": *samples, "w5_write_rate": *rate, "w5_window_sec": mixedDur.Seconds(),
+			"w5_write_workers": writeWorkers, "w5_list_workers": listWorkers,
+			"w6_connections": 10, "w6a_watchers": seqWatchers, "w6a_puts": seqPuts,
+			"w6b_watchers": concWatchers, "w6b_puts": concPuts,
+		},
 	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(out)
+	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if !valid {
+		return 1
+	}
+	return 0
 }

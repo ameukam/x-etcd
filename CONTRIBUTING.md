@@ -13,17 +13,22 @@ uv venv --python 3.12 "$cff"
 uv pip install --python "$cff/bin/python" 'cffconvert==2.0.0' 'setuptools<81'
 ```
 
-Alternatively put `cffconvert` on `PATH`. Use a system RocksDB installation, or put its `include` and `lib` under `research/native/rocksdb` in the same Git directory with its dynamic dependencies resolved. If you already have hooks, integrate the checks instead of overriding them. Otherwise enable the local hooks once:
+Alternatively put `cffconvert` on `PATH`. Use a system RocksDB installation, or put its `include` and `lib` under `research/native/rocksdb` in the same Git directory with its dynamic dependencies resolved.
+
+For `v0.1.1-research` install a Java runtime on `PATH` or under `research/java` in the Git directory. Supply the official [TLA+ tools v1.7.4 jar](https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar) at `research/tla2tools.jar` there or set `TLA_JAR` to its absolute path. The validator requires SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`. Nothing is downloaded by the gate.
+
+If you already have hooks, integrate the checks instead of overriding them. Otherwise enable the local hooks once:
 
 ```sh
 git config --local core.hooksPath .githooks
 ```
 
-- `python3 hack/verify-research.py` checks the working documents without running Go tests or issuing a receipt.
+- `python3 -B hack/verify-research.py` checks the working documents and model configurations without executing TLC or Go tests or issuing a receipt.
+- For a working-tree run, set `TLA_JAR`, put `java` on `PATH`, provide the native include and library paths for cgo and run `GOPROXY=off GONOPROXY=none GOTOOLCHAIN=local GOWORK=off python3 -B hack/verify-research.py --run "$(mktemp -d)/tests.jsonl"`. Use a fresh directory each time. This does not issue a receipt.
 - `./hack/check-commit.sh` checks the exact staged tree. Commit, automatic merge and `git am` hooks run this gate. It validates CFF, checks links and the journal tables, runs the [selected race-enabled tests](docs/research.md), and requires an actual pass for every listed test. Toolchain and module downloads are disabled during the run. Only execute trusted snapshots. The hooks are not a sandbox.
 - `./hack/check-commit.sh REVISION` validates an already reviewed revision. The push hook requires local passing receipts for every outgoing tree after the [pre-gate history](https://github.com/ameukam/x-etcd/commit/16a5bb57eb310d150ee339970e7667410432d317), including intermediate commits. It never runs historical code. Identical trees share a receipt. A local hook is bypassable, not an attestation from a reviewer.
 
-The gate prints the private evidence directory under the Git directory. Inspect `tests.jsonl` and `environment.txt`; verify `sha256` from that directory with `shasum -a 256 -c sha256`. Keep failed attempts. Never submit unredacted logs, credentials or cloud resource identifiers. If a deliberately changed expectation fails, explain the discrepancy and update the test and research record together.
+The gate prints the private evidence directory under the Git directory. Inspect `tests.jsonl`, `environment.txt`, `java.txt`, `inputs.txt`, `model.tsv` and each TLC log. Both [reference checks and all negative controls](docs/model/README.md) are mandatory. Verify `sha256` from that directory with `shasum -a 256 -c sha256`. Keep failed attempts. Never submit unredacted logs, credentials or cloud resource identifiers. If a deliberately changed expectation fails, explain the discrepancy and update the test and research record together.
 
 The gate supplements, not replaces, the existing Go presubmits. Run `./hack/verify-test.sh` for the wider local suite and `./hack/verify-lint.sh` in a clean checkout for full linting; the latter runs `go mod tidy`. The nested Kubernetes module, full A/B runs and live infrastructure are not part of this gate. No cloud environment is required.
 

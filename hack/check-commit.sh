@@ -28,6 +28,11 @@ fi
 if [ -x "$state/cff/bin/cffconvert" ]; then
     export PATH="$state/cff/bin:$PATH"
 fi
+if [ -x "$state/java/bin/java" ]; then
+    export PATH="$state/java/bin:$PATH"
+fi
+export TLA_JAR="${TLA_JAR:-$state/tla2tools.jar}"
+export PYTHONDONTWRITEBYTECODE=1
 if ! command -v cffconvert >/dev/null; then
     echo 'Install cffconvert for citation validation; see CONTRIBUTING.md.' >&2
     exit 1
@@ -51,6 +56,11 @@ printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
     cd "$snapshot/source"
     cffconvert --validate -i CITATION.cff
     shellcheck hack/check-commit.sh .githooks/pre-*
+    if [ -f hack/recovery.py ]; then
+        shellcheck benchmarking/run_ab_etcd.sh
+        java -version >"$run/java.txt" 2>&1
+        shasum -a 256 "$TLA_JAR" docs/model/*.cfg docs/model/*.tla >"$run/inputs.txt"
+    fi
     {
         printf 'tree=%s\n' "$tree"
         date -u '+start=%Y-%m-%dT%H:%M:%SZ'
@@ -67,7 +77,7 @@ printf 'Validating research tree %s; local evidence: %s\n' "$tree" "$run" >&2
     }
     cd "$run"
     date -u '+end=%Y-%m-%dT%H:%M:%SZ' >>environment.txt
-    shasum -a 256 environment.txt tests.jsonl >sha256
+    shasum -a 256 ./* >sha256
     shasum -a 256 -c sha256
 )
 if [ "$#" -eq 0 ] && [ "$(git write-tree)" != "$tree" ]; then

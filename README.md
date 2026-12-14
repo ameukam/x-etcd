@@ -26,7 +26,7 @@ golangci-lint run ./...
 
 ## Research baseline and local checks
 
-The 65,000-node figure is a design target, not a demonstrated scale limit. `v0.1.0-research` is a review snapshot, not an assurance of production readiness. See the [research protocol](docs/research.md) for what the local tests and historical comparisons can establish. Use [CITATION.cff](CITATION.cff) to cite the software.
+The 65,000-node figure is a design target, not a demonstrated scale limit. `v0.1.1-research` revises the original `v0.1.0-research` snapshot. The [bounded recovery model](docs/model/README.md) checks an abstract protocol, not the Go implementation. See the [research protocol](docs/research.md) for the limits of the local tests and historical comparisons. Use [CITATION.cff](CITATION.cff) to cite the software.
 
 Follow [Contributing](CONTRIBUTING.md) to enable the staged-tree research gate, replay a trusted revision and inspect its evidence. These checks are local and separate from CI.
 

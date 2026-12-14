@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
@@ -24,6 +25,7 @@ import (
 	"github.com/golang/snappy"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ameukam/x-etcd/mvcc"
@@ -76,30 +78,55 @@ const (
 	raftCmdSnappyMagic = 0x03
 )
 
+// A waiter belongs to one invocation, not to a reusable member/sequence pair.
+// Old log entries have no token: they still apply, but cannot wake a waiter.
+type requestID [16]byte
+
+func newRequestID() requestID {
+	var id requestID
+	for id == (requestID{}) {
+		_, _ = rand.Read(id[:])
+	}
+	return id
+}
+
 type raftCommand struct {
-	ID      uint64     `json:"id"`
+	Request requestID  `json:"request"`
 	Kind    raftOpKind `json:"kind"`
 	Payload []byte     `json:"payload"`
 }
 
-func encodeRaftCommand(id uint64, kind raftOpKind, payload []byte) []byte {
-	buf := make([]byte, 10+len(payload))
+// Keep the original binary envelope for protobuf requests. The v1 numeric
+// waiter ID stays zero. Older decoders skip the unknown length-delimited field
+// and apply the same request. Never change the public etcd protobuf schema.
+const requestField = protowire.MaxValidNumber
+
+func encodeRaftCommand(id requestID, kind raftOpKind, payload []byte) []byte {
+	buf := make([]byte, 10, 10+wire.SizeBytesField(requestField, len(id))+len(payload))
 	buf[0] = raftCmdBinaryMagic
 	buf[1] = byte(kind)
-	binary.BigEndian.PutUint64(buf[2:10], id)
-	copy(buf[10:], payload)
-	return buf
+	buf = wire.AppendBytesField(buf, requestField, id[:])
+	return append(buf, payload...)
 }
 
 func decodeRaftCommand(data []byte) (raftCommand, error) {
-	if len(data) >= 10 && data[0] == raftCmdBinaryMagic {
-		return raftCommand{
-			ID:      binary.BigEndian.Uint64(data[2:10]),
-			Kind:    raftOpKind(data[1]),
-			Payload: data[10:],
-		}, nil
-	}
 	var cmd raftCommand
+	if len(data) >= 10 && data[0] == raftCmdBinaryMagic {
+		cmd.Kind = raftOpKind(data[1])
+		cmd.Payload = data[10:]
+		if binary.BigEndian.Uint64(data[2:10]) == 0 {
+			num, typ, n := protowire.ConsumeTag(cmd.Payload)
+			if num == requestField && typ == protowire.BytesType {
+				id, size := protowire.ConsumeBytes(cmd.Payload[n:])
+				if size < 0 || len(id) != len(cmd.Request) {
+					return raftCommand{}, errors.New("invalid raft request token")
+				}
+				copy(cmd.Request[:], id)
+				cmd.Payload = cmd.Payload[n+size:]
+			}
+		}
+		return cmd, nil
+	}
 	err := json.Unmarshal(data, &cmd)
 	return cmd, err
 }
@@ -291,7 +318,7 @@ type raftNode struct {
 	peerTLS      *tls.Config
 
 	mu           sync.Mutex
-	pending      map[uint64]chan applyResult
+	pending      map[requestID]chan applyResult
 	readWaiters  map[string]chan uint64
 	applyWaiters []applyWaiter
 
@@ -309,7 +336,6 @@ type raftNode struct {
 	applyPending       atomic.Int64
 	snapReqCh          chan struct{}
 	applyFatalCh       chan struct{}
-	reqSeq             atomic.Uint64
 	leader             atomic.Uint64
 	term               atomic.Uint64
 	savedTerm          uint64
@@ -588,7 +614,7 @@ func newRaftNode(s *Server, cfg Config) (*raftNode, error) {
 		storage:       rs,
 		wal:           wal,
 		server:        s,
-		pending:       make(map[uint64]chan applyResult),
+		pending:       make(map[requestID]chan applyResult),
 		readWaiters:   make(map[string]chan uint64),
 		propCh:        make(chan propReq, 512),
 		persistDoneCh: make(chan struct{}, 1),
@@ -1741,8 +1767,7 @@ func (rn *raftNode) linearizableRead(ctx context.Context) error {
 
 func (rn *raftNode) execReadIndex(ctx context.Context) (uint64, error) {
 	for {
-		var keyBuf [8]byte
-		binary.BigEndian.PutUint64(keyBuf[:], rn.reqSeq.Add(1))
+		keyBuf := newRequestID()
 		key := string(keyBuf[:])
 		ch := make(chan uint64, 1)
 		rn.mu.Lock()
@@ -1921,8 +1946,20 @@ func (rn *raftNode) proposeLoop() {
 }
 
 func (rn *raftNode) propose(ctx context.Context, kind raftOpKind, payload []byte) (applyResult, error) {
-	id := (rn.id << 40) | rn.reqSeq.Add(1)
-	raw := encodeRaftCommand(id, kind, payload)
+	id := newRequestID()
+	var raw []byte
+	switch kind {
+	case raftOpLeaseRenew, raftOpAuth, raftOpCluster:
+		// JSON payloads cannot carry protobuf fields. The original JSON
+		// envelope permits adding a token without modifying their contents.
+		var err error
+		raw, err = json.Marshal(raftCommand{Request: id, Kind: kind, Payload: payload})
+		if err != nil {
+			return applyResult{}, err
+		}
+	default:
+		raw = encodeRaftCommand(id, kind, payload)
+	}
 	ch := make(chan applyResult, 1)
 	rn.mu.Lock()
 	rn.pending[id] = ch
@@ -1966,12 +2003,16 @@ func (rn *raftNode) propose(ctx context.Context, kind raftOpKind, payload []byte
 	}
 }
 
-func (rn *raftNode) proposeConfChange(ctx context.Context, ccType raftpb.ConfChangeType, nodeID uint64, ctxData []byte) (applyResult, error) {
-	id := (rn.id << 40) | rn.reqSeq.Add(1)
+func (rn *raftNode) proposeConfChange(ctx context.Context, ccType raftpb.ConfChangeType, cmd clusterCommand) (applyResult, error) {
+	id := newRequestID()
+	cmd.Request = id
+	ctxData, err := json.Marshal(cmd)
+	if err != nil {
+		return applyResult{}, err
+	}
 	cc := &raftpb.ConfChange{
-		Id:      proto.Uint64(id),
 		Type:    ccType.Enum(),
-		NodeId:  proto.Uint64(nodeID),
+		NodeId:  proto.Uint64(cmd.ID),
 		Context: ctxData,
 	}
 	ch := make(chan applyResult, 1)
@@ -2010,7 +2051,7 @@ func (rn *raftNode) votersAndLearners() (voters []uint64, learners []uint64) {
 }
 
 type kvBatchItem struct {
-	id uint64
+	id requestID
 }
 
 func (rn *raftNode) applyCommittedEntries(entries []*raftpb.Entry) bool {
@@ -2128,9 +2169,9 @@ func (rn *raftNode) applyCommittedEntries(entries []*raftpb.Entry) bool {
 						}
 					}
 					rn.mu.Lock()
-					ch, ok := rn.pending[cc.GetId()]
+					ch, ok := rn.pending[cmd.Request]
 					if ok {
-						delete(rn.pending, cc.GetId())
+						delete(rn.pending, cmd.Request)
 					}
 					rn.mu.Unlock()
 					if ok {
@@ -2166,7 +2207,7 @@ func (rn *raftNode) tryQueueKV(data []byte, idx, term uint64, kvItems *[]kvBatch
 	case raftOpPut:
 		var req pb.PutRequest
 		if wire.Unmarshal(cmd.Payload, &req) == nil {
-			*kvItems = append(*kvItems, kvBatchItem{id: cmd.ID})
+			*kvItems = append(*kvItems, kvBatchItem{id: cmd.Request})
 			*kvOps = append(*kvOps, mvcc.BatchOp{Put: &req})
 			*kvLastIdx = idx
 			*kvLastTerm = term
@@ -2175,7 +2216,7 @@ func (rn *raftNode) tryQueueKV(data []byte, idx, term uint64, kvItems *[]kvBatch
 	case raftOpDeleteRange:
 		var req pb.DeleteRangeRequest
 		if wire.Unmarshal(cmd.Payload, &req) == nil {
-			*kvItems = append(*kvItems, kvBatchItem{id: cmd.ID})
+			*kvItems = append(*kvItems, kvBatchItem{id: cmd.Request})
 			*kvOps = append(*kvOps, mvcc.BatchOp{Delete: &req})
 			*kvLastIdx = idx
 			*kvLastTerm = term
@@ -2184,7 +2225,7 @@ func (rn *raftNode) tryQueueKV(data []byte, idx, term uint64, kvItems *[]kvBatch
 	case raftOpTxn:
 		var req pb.TxnRequest
 		if wire.Unmarshal(cmd.Payload, &req) == nil {
-			*kvItems = append(*kvItems, kvBatchItem{id: cmd.ID})
+			*kvItems = append(*kvItems, kvBatchItem{id: cmd.Request})
 			*kvOps = append(*kvOps, mvcc.BatchOp{Txn: &req})
 			*kvLastIdx = idx
 			*kvLastTerm = term
@@ -2247,7 +2288,7 @@ func (rn *raftNode) applyBatchedEntry(body []byte, idx, term uint64, kvItems *[]
 func (rn *raftNode) applyEntry(data []byte, appliedOp *storage.WriteOp) bool {
 	cmd, err := decodeRaftCommand(data)
 	if err != nil {
-		return true
+		return false
 	}
 	var res applyResult
 	switch cmd.Kind {
@@ -2320,9 +2361,9 @@ func (rn *raftNode) applyEntry(data []byte, appliedOp *storage.WriteOp) bool {
 	}
 
 	rn.mu.Lock()
-	ch, ok := rn.pending[cmd.ID]
+	ch, ok := rn.pending[cmd.Request]
 	if ok {
-		delete(rn.pending, cmd.ID)
+		delete(rn.pending, cmd.Request)
 	}
 	rn.mu.Unlock()
 	if ok {
