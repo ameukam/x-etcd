@@ -22,6 +22,9 @@ from pathlib import Path
 from statistics import median
 
 BACKENDS = ('etcd', 'xetcd')
+STUDY_ROUNDS = 12
+STUDY_ETCD_FIRST = (1, 4, 5, 8, 9, 12)
+STUDY_DATASET = 'a9c8379b95f8df60914020688d9b317083b8137619965d388355b9828a6e1ef2'
 PHASES = ('W1', 'W2', 'W3a', 'W3b', 'W4', 'W5a', 'W5b', 'W6a', 'W6b')
 
 
@@ -32,7 +35,15 @@ def require(ok, message):
 
 def read_plan(root):
     header, *plan = (root / 'plan.txt').read_text().splitlines()
-    if header == 'list-pilot-v1':
+    study = header == 'list-paired-v1'
+    if study:
+        rounds, smoke, samples, rate = STUDY_ROUNDS, 0, 1000, None
+        env = (root / 'environment.txt').read_text().splitlines()
+        require([line for line in env if line.startswith('ROUNDS=')] ==
+                ['ROUNDS=12 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0'] and
+                [line.split()[0] for line in env if line.startswith('GOMAXPROCS=')] == ['GOMAXPROCS=4'],
+                'incorrect paired LIST environment')
+    elif header == 'list-pilot-v1':
         rounds, smoke, samples, rate = 4, 0, 1000, None
         require('GOMAXPROCS=4 ' in (root / 'environment.txt').read_text(), 'incorrect pilot CPU setting')
     else:
@@ -40,9 +51,10 @@ def read_plan(root):
         require(1 <= rounds <= 30 and smoke in (0, 1) and 1 <= rate <= 1_000_000 and
                 samples >= (1 if smoke else 1000), 'invalid workload parameters')
     require(rounds % 2 == 0 or (smoke and rounds == 1), 'unbalanced round count')
+    etcd_first = STUDY_ETCD_FIRST if study else range(1, rounds + 1, 2)
     expected = [(backend, r) for r in range(1, rounds + 1)
-                for backend in (BACKENDS if r % 2 else BACKENDS[::-1])]
-    require(plan == [f'{b} {r}' for b, r in expected], 'schedule must alternate the starting backend')
+                for backend in (BACKENDS if r in etcd_first else BACKENDS[::-1])]
+    require(plan == [f'{b} {r}' for b, r in expected], 'schedule differs from prescribed backend order')
     observed = [line.split()[1:] for line in (root / 'order.txt').read_text().splitlines()]
     require(observed == [[f'{b}-r{r}'] for b, r in expected], 'actual order differs from plan')
     return rounds, bool(smoke), samples, rate
@@ -89,10 +101,41 @@ def paired_ratios(upstream, candidate):
     return [x / a for a, x in zip(upstream, candidate, strict=True)]
 
 
+def study_blocks(runs, metric):
+    ratios = paired_ratios(*([row[0][metric] for row in runs[b]] for b in BACKENDS))
+    blocks = [math.sqrt(ratios[i] * ratios[i + 1]) for i in range(0, STUDY_ROUNDS, 2)]
+    require(all(math.isfinite(x) and x > 0 for x in blocks), f'invalid {metric} block ratio')
+    ordered = sorted(blocks)
+    # With six blocks, dropping any one leaves either the third or fourth as median.
+    middle = ordered[2:4]
+    return dict(ratios=ratios, blocks=blocks, median=median(middle),
+                interval=[ordered[0], ordered[-1]], leave_one_out=middle,
+                etcd_first=median(x for r, x in enumerate(ratios, 1) if r in STUDY_ETCD_FIRST),
+                xetcd_first=median(x for r, x in enumerate(ratios, 1) if r not in STUDY_ETCD_FIRST))
+
+
+def report_study(runs):
+    primary = study_blocks(runs, 'p99_ms')
+    secondary = study_blocks(runs, 'ops_sec')
+    low, high = primary['interval']
+    if max(high, primary['etcd_first'], primary['xetcd_first']) < 1:
+        direction = 'xetcd_lower'
+    elif min(low, primary['etcd_first'], primary['xetcd_first']) > 1:
+        direction = 'xetcd_higher'
+    else:
+        direction = 'inconclusive'
+    print('Isolated LIST list-paired-v1: 12 paired rounds, six two-round blocks. Ratios: xetcd/etcd.')
+    print('Block min/max: exact 96.875% sign interval for the median under continuous iid blocks.')
+    for metric, result in [('p99_ms', primary), ('ops_sec', secondary)]:
+        print('BLOCKS', metric, json.dumps(result, separators=(',', ':'), allow_nan=False))
+    print('PRIMARY p99_ms', direction)
+
+
 def analyze(root):
     rounds, smoke, samples, rate = read_plan(root)
-    pilot = rate is None
-    phases = ('W4',) if pilot else PHASES
+    isolated = rate is None
+    study = isolated and rounds == STUDY_ROUNDS
+    phases = ('W4',) if isolated else PHASES
     runs = {b: [] for b in BACKENDS}
     config = signature = None
     for i in range(1, rounds + 1):
@@ -108,7 +151,10 @@ def analyze(root):
             config = c
             ws = run['workloads']
             sig = [(w['name'], w['ops_unit'], w['latency']) for w in ws]
-            if pilot:
+            if study:
+                require(c['value_bytes'] == 128054 and c['dataset_sha256'] == STUDY_DATASET,
+                        f'{label}: dataset differs from original LIST pilot')
+            if isolated:
                 require(c['profile'] == 'list-pilot-v1' and c['warmup'] == c['list_keys'] == 64
                         and c['value_bytes'] > 0 and re.fullmatch('[a-f0-9]{64}', c['dataset_sha256'])
                         and sig == [('W4_IsolatedList', 'completed_list', 'request_to_response')],
@@ -124,7 +170,10 @@ def analyze(root):
             runs[backend].append(ws)
 
     # Do not print a partial comparison if a later pair is incomplete.
-    if pilot:
+    if study:
+        report_study(runs)
+        return
+    if isolated:
         print(f"Isolated LIST pilot only: {config['value_bytes']} value bytes, dataset {config['dataset_sha256']}")
     else:
         print('SMOKE ONLY' if smoke else 'Descriptive only; no causal inference.')

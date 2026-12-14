@@ -17,6 +17,7 @@
       "evidence": ["M4", "M5", "M6"],
       "models": [],
       "contrast": [],
+      "protocol": "docs/list-paired.md",
       "data": ["list-pilot-v1"],
       "limit": "A frozen one-host comparison and workload validity checks, not a general performance claim."
     },

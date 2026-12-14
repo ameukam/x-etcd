@@ -177,6 +177,8 @@ def check_registry(claims):
     require(registry['format'] == 1 and set(registry['questions']) == set(questions),
             'question registry differs from research protocol')
     linked, profiles, datasets = set(), set(), set()
+    require(registry['questions']['Q3']['protocol'] == 'docs/list-paired.md', 'missing LIST protocol')
+    rows(ROOT / registry['questions']['Q3']['protocol'])
     for name, question in registry['questions'].items():
         require(question['limit'] and question['evidence'], f'{name}: missing evidence or limit')
         require(name == 'Q3' or (question['models'] and question['contrast']), f'{name}: missing comparison')

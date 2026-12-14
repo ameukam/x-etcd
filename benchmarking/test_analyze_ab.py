@@ -12,11 +12,124 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import io
+import json
+import subprocess
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from analyze_ab import check_list, check_workload, paired_ratios, read_plan
+from analyze_ab import analyze, check_list, check_workload, paired_ratios, read_plan
+
+
+STUDY_ENV = ('ROUNDS=12 SMOKE=0 W4_SAMPLES=1000 W5_WRITE_RATE=0\n'
+             'GOMAXPROCS=4 GOMEMLIMIT=default\n')
+
+
+def write_study_plan(root, first='exxeexxeexxe'):
+    rows = []
+    for r, start in enumerate(first, 1):
+        for backend in (('etcd', 'xetcd') if start == 'e' else ('xetcd', 'etcd')):
+            rows.append(f'{backend} {r}')
+    (root / 'plan.txt').write_text('list-paired-v1\n' + '\n'.join(rows) + '\n')
+    (root / 'order.txt').write_text(''.join(f"2026-01-01T00:00:00Z {row.replace(' ', '-r')}\n"
+                                            for row in rows))
+    (root / 'environment.txt').write_text(STUDY_ENV)
+
+
+def write_study_trials(root, p99, **overrides):
+    write_study_plan(root)
+    config = dict(profile='list-pilot-v1', smoke=False, w4_samples=1000, warmup=64, list_keys=64,
+                  percentile='nearest_rank', value_bytes=128054,
+                  dataset_sha256='a9c8379b95f8df60914020688d9b317083b8137619965d388355b9828a6e1ef2')
+    config.update(overrides)
+    for r, latency in enumerate(p99, 1):
+        for backend, ms, sec in [('etcd', 64, 1), ('xetcd', latency, 3)]:
+            label = f'{backend}-r{r}'
+            w = dict(name='W4_IsolatedList', ops_unit='completed_list', latency='request_to_response',
+                     ops=1000, attempts=1000, errors=0, overload=0, sec=sec, ops_sec=1000 / sec,
+                     p50_ms=ms, p95_ms=ms, p99_ms=ms, samples_ms=[ms] * 1000)
+            run = dict(label=label, valid=True, leader='a', follower='b', config=config, workloads=[w])
+            (root / f'{label}.json').write_text(json.dumps(run))
+
+
+class ListStudy(unittest.TestCase):
+    def test_summary_pairs_adjacent_rounds_and_stratifies_by_actual_start(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
+            root = Path(tmp)
+            latencies = [9, 1, 1, 36, 49, 1, 1, 16, 4, 1, 1, 25]
+            write_study_trials(root, latencies)
+            analyze(root)
+        lines = [line.split(' ', 2) for line in out.getvalue().splitlines() if line.startswith('BLOCKS ')]
+        self.assertEqual([metric for _, metric, _ in lines], ['p99_ms', 'ops_sec'])
+        self.assertEqual(json.loads(lines[0][2]), dict(
+            ratios=[v / 64 for v in latencies], blocks=[v / 64 for v in [3, 6, 7, 4, 2, 5]],
+            median=4.5 / 64, interval=[2 / 64, 7 / 64], leave_one_out=[4 / 64, 5 / 64],
+            etcd_first=20.5 / 64, xetcd_first=1 / 64))
+        self.assertEqual(json.loads(lines[1][2]), dict(
+            ratios=[1 / 3] * 12, blocks=[1 / 3] * 6, median=1 / 3, interval=[1 / 3, 1 / 3],
+            leave_one_out=[1 / 3, 1 / 3], etcd_first=1 / 3, xetcd_first=1 / 3))
+        self.assertIn('PRIMARY p99_ms xetcd_lower', out.getvalue())
+
+    def test_direction_requires_strict_agreement_of_interval_and_both_strata(self):
+        for latencies, direction in [
+                ([128] * 12, 'xetcd_higher'), ([64, 64] + [32] * 10, 'inconclusive'),
+                ([32, 32] + [128] * 10, 'inconclusive'),
+                ([128, 16, 16, 128] * 3, 'inconclusive'),
+                ([256, 32, 32, 256] * 3, 'inconclusive')]:
+            with self.subTest(latencies=latencies), TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
+                root = Path(tmp)
+                write_study_trials(root, latencies)
+                analyze(root)
+                self.assertIn(f'PRIMARY p99_ms {direction}', out.getvalue())
+
+    def test_consistent_but_wrong_inputs_and_bad_last_trial_never_yield_summary(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
+            root = Path(tmp)
+            for changes in [dict(dataset_sha256='f' * 64), dict(value_bytes=128055),
+                            dict(profile='list-paired-v1'), dict(warmup=63), dict(list_keys=65)]:
+                write_study_trials(root, [32] * 12, **changes)
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    analyze(root)
+            write_study_trials(root, [32] * 12)
+            path = root / 'xetcd-r12.json'
+            trial = json.loads(path.read_text())
+            trial['workloads'][0]['samples_ms'].pop()
+            path.write_text(json.dumps(trial))
+            with self.assertRaises(ValueError):
+                analyze(root)
+            self.assertEqual(out.getvalue(), '')
+
+    def test_six_blocks_must_reverse_start_order_even_when_plan_and_log_agree(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_study_plan(root)
+            self.assertEqual(read_plan(root), (12, False, 1000, None))
+            order = (root / 'order.txt').read_text().splitlines()
+            for observed in [order[:-1], order + order[:2], order[:6] + order[7:5:-1] + order[8:]]:
+                (root / 'order.txt').write_text('\n'.join(observed))
+                with self.assertRaises(ValueError):
+                    read_plan(root)
+            for first in ['ex' * 6, 'xeex' * 3, 'exxe' * 2]:
+                write_study_plan(root, first)
+                with self.assertRaises(ValueError):
+                    read_plan(root)
+            write_study_plan(root)
+            for env in [STUDY_ENV.replace('=4 ', '=40 '), STUDY_ENV.replace('SMOKE=0', 'SMOKE=1')]:
+                (root / 'environment.txt').write_text(env)
+                with self.assertRaises(ValueError):
+                    read_plan(root)
+
+    def test_runner_rejects_study_overrides_before_binary_lookup(self):
+        runner = Path(__file__).with_name('run_ab_etcd.sh')
+        env = dict(LIST_STUDY='1', ETCD_BIN='/dev/null')
+        for key, value in [('LIST_STUDY', '2'), ('LIST_STUDY', ''), ('LIST_PILOT', '1'),
+                           ('SMOKE', '1'), ('ROUNDS', '12'), ('W4_SAMPLES', '1000'),
+                           ('W5_WRITE_RATE', '32'), ('ROUNDS', ''), ('GOMAXPROCS', '8')]:
+            with self.subTest(key=key, value=value):
+                p = subprocess.run(['bash', str(runner)], env=env | {key: value}, capture_output=True)
+                self.assertEqual(p.returncode, 2, p.stderr)
 
 
 class PairedEvidence(unittest.TestCase):

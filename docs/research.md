@@ -115,6 +115,10 @@ python3 -B benchmarking/analyze_ab.py "$RESULTS_DIR" | cmp - "$RESULTS_DIR/summa
 
 Local smoke provenance: the upstream server was built from cached `go.etcd.io/etcd/server/v3` v3.7.3 in a separate module with gRPC v1.84.0 and `genproto/googleapis/{api,rpc}` v0.0.0-20260921155816-b14227669459. The original dependency versions were not all cached. This is neither the historical v3.7.4 binary nor a release-binary comparison.
 
+### Paired LIST follow-up: `list-paired-v1`
+
+[The blocked crossover protocol](list-paired.md) tests whether the pilot's p99 direction persists across six new order-balanced blocks. It uses a different schedule and estimator. Do not pool the studies.
+
 ### Fixed isolated LIST pilot: `list-pilot-v1`
 
 **Question.** How does client-observed p99 for an idle linearizable prefix read differ between these two builds on one loopback host when application write history is fixed? A timed write phase would let a faster backend create more prior versions. The [pilot](../cmd/x-etcd-ab/list_pilot.go) skips all other phases. Do not pool it with W4 in the full suite or the historical measurements.
