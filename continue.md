@@ -2,6 +2,8 @@
 
 Work from the root of `github.com/ameukam/x-etcd`. A full GitHub clone is enough. No transfer archive, previous conversation or cloud credentials are needed.
 
+See [STATE.md](STATE.md) for phase results, the unresolved shutdown race and workstation setup.
+
 ## Checkpoint
 
 Phases 9–13 ended at `0d71e562`. This is a historical checkpoint, not a required checkout. Do not reset the branch. The three-zone S3NS experiment used `a82dd2f3`, **before** the [watch registration fix](docs/compatibility.md#watch-creation-counterexample) in `0a97e7ed`. The fix passed local checks, not a repeat cloud trial.
