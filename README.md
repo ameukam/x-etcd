@@ -26,6 +26,8 @@ golangci-lint run ./...
 
 ## Research baseline and local checks
 
+[Continue the research](continue.md) from a fresh clone: replay the archived evidence and prepare the Phase 14 proposal.
+
 The 65,000-node figure is a design target, not a demonstrated scale limit. `v0.1.1-research` revises the original `v0.1.0-research` snapshot. Subsequent work separates [recovery](docs/model/README.md) from [election safety, progress and observation](docs/model/Election.md). These bounded models check protocols, not the Go implementation. See the [research protocol](docs/research.md) for the limits of the local tests and historical comparisons. Use [CITATION.cff](CITATION.cff) to cite the software.
 
 Follow [Contributing](CONTRIBUTING.md) to enable the staged-tree research gate, replay a trusted revision and inspect its evidence. These checks are local and separate from CI.
