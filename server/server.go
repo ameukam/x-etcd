@@ -220,15 +220,19 @@ func (s *Server) Start() error {
 		return err
 	}
 	s.lis = lis
-	if m, ok := s.membership.members[s.cfg.MemberID]; ok {
-		if len(s.cfg.AdvertiseClientURLs) > 0 {
-			m.ClientURLs = append([]string(nil), s.cfg.AdvertiseClientURLs...)
-		} else if len(m.ClientURLs) == 0 {
-			scheme := "http://"
-			if s.cfg.ClientTLS != nil {
-				scheme = "https://"
+	// Only mutate local membership directly when publishSelfLoop will not replicate
+	// ClientURLs through Raft (standalone mode or static Raft without AdvertiseClientURLs).
+	if s.raft == nil || !shouldPublishSelf(s.cfg) {
+		if m, ok := s.membership.members[s.cfg.MemberID]; ok {
+			if len(s.cfg.AdvertiseClientURLs) > 0 {
+				m.ClientURLs = append([]string(nil), s.cfg.AdvertiseClientURLs...)
+			} else if len(m.ClientURLs) == 0 {
+				scheme := "http://"
+				if s.cfg.ClientTLS != nil {
+					scheme = "https://"
+				}
+				m.ClientURLs = []string{scheme + lis.Addr().String()}
 			}
-			m.ClientURLs = []string{scheme + lis.Addr().String()}
 		}
 	}
 	s.watches.start()

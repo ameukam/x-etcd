@@ -457,6 +457,89 @@ func TestEtcdManager1To3DynamicClusterMTLS(t *testing.T) {
 	})
 }
 
+// TestRaftStaticClusterPublishesAllClientURLs verifies that when a 3-node cluster boots with
+// InitialClusterState="new" and AdvertiseClientURLs (as etcd-manager does on initial 3-node
+// clusters), every member replicates its ClientURLs via Raft so MemberList on every node
+// includes endpoints for all 3 peers.
+func TestRaftStaticClusterPublishesAllClientURLs(t *testing.T) {
+	ctx := context.Background()
+	srvTLS, cliTLS := testMTLSConfigs(t)
+
+	cAddrs := []string{freeTCPAddr(t), freeTCPAddr(t), freeTCPAddr(t)}
+	pAddrs := []string{freeTCPAddr(t), freeTCPAddr(t), freeTCPAddr(t)}
+	names := []string{"etcd-a", "etcd-b", "etcd-c"}
+	peers := make([]server.Peer, 3)
+	for i := range 3 {
+		peers[i] = server.Peer{
+			ID:       uint64(i + 1),
+			Name:     names[i],
+			PeerAddr: pAddrs[i],
+			PeerURL:  "https://" + pAddrs[i],
+		}
+	}
+
+	var clis []*clientv3.Client
+	for i := range 3 {
+		srv, err := server.New(server.Config{
+			Name:                  names[i],
+			ListenAddr:            cAddrs[i],
+			PeerAddr:              pAddrs[i],
+			AdvertiseClientURLs:   []string{"https://" + cAddrs[i]},
+			AdvertisePeerURLs:     []string{"https://" + pAddrs[i]},
+			InitialCluster:        peers,
+			InitialClusterState:   "new",
+			ClusterID:             777,
+			MemberID:              uint64(i + 1),
+			ClientTLS:             srvTLS,
+			PeerTLS:               srvTLS,
+			RaftHeartbeatInterval: 40 * time.Millisecond,
+			RaftElectionTimeout:   400 * time.Millisecond,
+			Backend:               storage.Config{Type: "pebble", Dir: filepath.Join(t.TempDir(), names[i])},
+		})
+		if err != nil {
+			t.Fatalf("new node %d: %v", i, err)
+		}
+		if err := srv.Start(); err != nil {
+			t.Fatalf("start node %d: %v", i, err)
+		}
+		t.Cleanup(func() { _ = srv.Stop() })
+
+		cli, err := clientv3.New(clientv3.Config{
+			Endpoints:   []string{"https://" + cAddrs[i]},
+			DialTimeout: 5 * time.Second,
+			TLS:         cliTLS,
+		})
+		if err != nil {
+			t.Fatalf("client node %d: %v", i, err)
+		}
+		t.Cleanup(func() { _ = cli.Close() })
+		clis = append(clis, cli)
+	}
+
+	wantURLs := map[string]string{
+		"etcd-a": "https://" + cAddrs[0],
+		"etcd-b": "https://" + cAddrs[1],
+		"etcd-c": "https://" + cAddrs[2],
+	}
+	for i, cli := range clis {
+		waitForCondition(t, 8*time.Second, fmt.Sprintf("node %d observes all 3 members' ClientURLs", i), func() bool {
+			cctx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			ml, err := cli.MemberList(cctx)
+			if err != nil || len(ml.Members) != 3 {
+				return false
+			}
+			for _, m := range ml.Members {
+				want, ok := wantURLs[m.Name]
+				if !ok || len(m.ClientURLs) != 1 || m.ClientURLs[0] != want {
+					return false
+				}
+			}
+			return true
+		})
+	}
+}
+
 // TestEtcdManagerUnixSocketForceNewCluster exercises etcd-manager's restore process mode:
 // unixs:// client and peer sockets with mTLS and --force-new-cluster.
 func TestEtcdManagerUnixSocketForceNewCluster(t *testing.T) {

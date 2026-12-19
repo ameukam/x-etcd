@@ -857,8 +857,12 @@ func (rn *raftNode) persistReady(rd raft.Ready) error {
 	return err
 }
 
+func shouldPublishSelf(cfg Config) bool {
+	return cfg.PeerAddr != "" && (cfg.InitialClusterState == "existing" || len(cfg.AdvertiseClientURLs) > 0)
+}
+
 func (rn *raftNode) start() {
-	needPublish := rn.server.cfg.InitialClusterState == "existing" || len(rn.server.cfg.AdvertiseClientURLs) > 0
+	needPublish := shouldPublishSelf(rn.server.cfg)
 	rn.sendersMu.RLock()
 	nGoroutines := 4 + len(rn.senders)
 	if needPublish {

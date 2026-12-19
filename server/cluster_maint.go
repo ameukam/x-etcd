@@ -80,7 +80,7 @@ func newMembership(cfg Config, be storage.Backend) *membership {
 				if len(cfg.AdvertisePeerURLs) > 0 {
 					peerURLs = append([]string(nil), cfg.AdvertisePeerURLs...)
 				}
-				if len(cfg.AdvertiseClientURLs) > 0 {
+				if !shouldPublishSelf(cfg) && len(cfg.AdvertiseClientURLs) > 0 {
 					clientURLs = append([]string(nil), cfg.AdvertiseClientURLs...)
 				}
 			}
@@ -103,11 +103,15 @@ func newMembership(cfg Config, be storage.Backend) *membership {
 			}
 			peerURLs = []string{peerURL}
 		}
+		var clientURLs []string
+		if !shouldPublishSelf(cfg) && len(cfg.AdvertiseClientURLs) > 0 {
+			clientURLs = append([]string(nil), cfg.AdvertiseClientURLs...)
+		}
 		m.members[cfg.MemberID] = &pb.Member{
 			ID:         cfg.MemberID,
 			Name:       cfg.Name,
 			PeerURLs:   append([]string(nil), peerURLs...),
-			ClientURLs: append([]string(nil), cfg.AdvertiseClientURLs...),
+			ClientURLs: clientURLs,
 		}
 	}
 	m.nextID.Store(maxID + 100)

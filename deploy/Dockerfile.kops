@@ -8,7 +8,7 @@
 #     -t ghcr.io/<org>/x-etcd:v3.7.4 --push .
 
 ARG GO_VERSION=1.27
-ARG ETCDCTL_IMAGE=registry.k8s.io/etcd:3.6.0-0
+ARG ETCDCTL_IMAGE=gcr.io/etcd-development/etcd:v3.6.0
 ARG XETCD_VERSION=3.7.4
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS builder

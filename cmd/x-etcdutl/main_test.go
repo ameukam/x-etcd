@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"io"
 	"os"
@@ -66,6 +67,26 @@ func TestSnapshotSaveAndRestoreRoundTrip(t *testing.T) {
 	_ = os.WriteFile(badPath, tampered, 0o600)
 	if err := runSnapshotRestore([]string{badPath, "--data-dir", filepath.Join(t.TempDir(), "bad-out")}); err == nil {
 		t.Fatalf("expected checksum mismatch error on tampered snapshot")
+	}
+
+	// Verify outer-gzipped snapshot.db.gz (as written by etcd-manager SnapshotSave) restores cleanly.
+	gzPath := filepath.Join(t.TempDir(), "snapshot.db.gz")
+	gzFile, err := os.Create(gzPath)
+	if err != nil {
+		t.Fatalf("create gz snapshot: %v", err)
+	}
+	gzw := gzip.NewWriter(gzFile)
+	if _, err := gzw.Write(snapBytes); err != nil {
+		t.Fatalf("write gz snapshot: %v", err)
+	}
+	if err := gzw.Close(); err != nil || gzFile.Close() != nil {
+		t.Fatalf("close gz snapshot: %v", err)
+	}
+	if err := runSnapshotRestore([]string{gzPath, "--data-dir", filepath.Join(t.TempDir(), "restored-gz")}); err != nil {
+		t.Fatalf("runSnapshotRestore(outer-gzip): %v", err)
+	}
+	if err := runSnapshotRestore([]string{gzPath, "--skip-hash-check", "--data-dir", filepath.Join(t.TempDir(), "restored-gz-skip")}); err != nil {
+		t.Fatalf("runSnapshotRestore(outer-gzip, --skip-hash-check): %v", err)
 	}
 
 	// Invoke with etcd-manager's exact argument layout.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"errors"
 	"flag"
@@ -78,6 +79,60 @@ func runSnapshotRestore(args []string) error {
 	return restoreSnapshotFile(snapFile, *dataDir, *skipHash)
 }
 
+func verifyTrailingSHA256(f *os.File, size int64) (bool, error) {
+	if size < sha256.Size {
+		return false, nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	h := sha256.New()
+	if _, err := io.CopyN(h, f, size-sha256.Size); err != nil {
+		return false, err
+	}
+	var expected [sha256.Size]byte
+	if _, err := io.ReadFull(f, expected[:]); err != nil {
+		return false, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	return bytes.Equal(h.Sum(nil), expected[:]), nil
+}
+
+// unwrapOuterGzip detects snapshots wrapped in an outer gzip stream (e.g. etcd-manager's
+// snapshot.db.gz) and decompresses them to a temporary file so the inner trailing SHA-256
+// and SnapshotMVCC payload can be verified and restored.
+func unwrapOuterGzip(src *os.File) (*os.File, int64, func(), error) {
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return nil, 0, nil, err
+	}
+	gz, err := gzip.NewReader(src)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	defer gz.Close()
+
+	tmp, err := os.CreateTemp("", "x-etcdutl-unzip-*")
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+	}
+	n, err := io.Copy(tmp, gz) //nolint:gosec // local operator backup snapshot
+	if err != nil {
+		cleanup()
+		return nil, 0, nil, err
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, 0, nil, err
+	}
+	return tmp, n, cleanup, nil
+}
+
 func restoreSnapshotFile(snapshotPath, dataDir string, skipHash bool) error {
 	f, err := os.Open(filepath.Clean(snapshotPath)) //nolint:gosec // CLI snapshot path intentionally provided by operator/etcd-manager
 	if err != nil {
@@ -89,26 +144,41 @@ func restoreSnapshotFile(snapshotPath, dataDir string, skipHash bool) error {
 	if err != nil {
 		return fmt.Errorf("stat snapshot: %w", err)
 	}
-	if info.Size() < sha256.Size {
-		return fmt.Errorf("snapshot %q too small (%d bytes)", snapshotPath, info.Size())
+	size := info.Size()
+	if size < sha256.Size {
+		return fmt.Errorf("snapshot %q too small (%d bytes)", snapshotPath, size)
 	}
 
-	payloadSize := info.Size() - sha256.Size
-	if !skipHash {
-		h := sha256.New()
-		if _, err := io.CopyN(h, f, payloadSize); err != nil {
-			return fmt.Errorf("hash snapshot payload: %w", err)
+	ok, verr := verifyTrailingSHA256(f, size)
+	if verr != nil && !skipHash {
+		return fmt.Errorf("verify snapshot checksum: %w", verr)
+	}
+	if !ok {
+		// Unwrap outer gzip layer (e.g. etcd-manager snapshot.db.gz) even when --skip-hash-check
+		// is passed: if the decompressed payload itself verifies or starts with gzip/sentinel, use it.
+		if unwrapped, unSize, cleanup, gerr := unwrapOuterGzip(f); gerr == nil {
+			defer cleanup()
+			innerOK, _ := verifyTrailingSHA256(unwrapped, unSize)
+			var hdr [len(emptySnapshotSentinel)]byte
+			nHdr, _ := unwrapped.ReadAt(hdr[:], 0)
+			isInnerGzip := nHdr >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b
+			isSentinel := nHdr == len(emptySnapshotSentinel) && string(hdr[:]) == emptySnapshotSentinel
+			if innerOK || (skipHash && (isInnerGzip || isSentinel)) {
+				f = unwrapped
+				size = unSize
+				ok = innerOK
+			}
 		}
-		var expected [sha256.Size]byte
-		if _, err := io.ReadFull(f, expected[:]); err != nil {
-			return fmt.Errorf("read snapshot checksum: %w", err)
-		}
-		if !bytes.Equal(h.Sum(nil), expected[:]) {
-			return errors.New("snapshot SHA-256 checksum mismatch")
-		}
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return fmt.Errorf("seek snapshot: %w", err)
-		}
+	}
+	if !skipHash && !ok {
+		return errors.New("snapshot SHA-256 checksum mismatch")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek snapshot: %w", err)
+	}
+	payloadSize := size
+	if ok || !skipHash {
+		payloadSize = size - sha256.Size
 	}
 
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
