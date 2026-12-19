@@ -325,6 +325,7 @@ type raftNode struct {
 	readBatchMu        sync.Mutex
 	readInFlight       bool
 	readNextBatch      *readBatch
+	readStopped        bool // under readBatchMu: set by stop before wg.Wait, so no read adds to wg afterwards
 	propCh             chan propReq
 	propPeak           atomic.Int32
 	persisting         atomic.Bool
@@ -841,6 +842,9 @@ func (rn *raftNode) stop() {
 		return
 	}
 	close(rn.stopCh)
+	rn.readBatchMu.Lock()
+	rn.readStopped = true
+	rn.readBatchMu.Unlock()
 	rn.stopCancel()
 	_ = rn.peerLis.Close()
 	rn.node.Stop()
@@ -1703,6 +1707,10 @@ func (rn *raftNode) waitApplied(ctx context.Context, idx uint64) error {
 
 func (rn *raftNode) linearizableRead(ctx context.Context) error {
 	rn.readBatchMu.Lock()
+	if rn.readStopped {
+		rn.readBatchMu.Unlock()
+		return errors.New("raft stopped")
+	}
 	if rn.readInFlight {
 		// Coalesce all concurrent readers arriving during an in-flight ReadIndex
 		// into one single next wave (strictly linearizable: its ReadIndex starts
@@ -1732,15 +1740,18 @@ func (rn *raftNode) linearizableRead(ctx context.Context) error {
 	// Serve any queued next-wave readers in one ReadIndex before releasing leader baton.
 	rn.readBatchMu.Lock()
 	next := rn.readNextBatch
-	if next == nil {
+	if next == nil || rn.readStopped {
+		// After stop, queued readers return on stopCh.
+		rn.readNextBatch = nil
 		rn.readInFlight = false
 		rn.readBatchMu.Unlock()
 	} else {
 		rn.readNextBatch = nil
+		// Add under readBatchMu: stop sets readStopped under it before wg.Wait.
+		rn.wg.Add(1)
 		rn.readBatchMu.Unlock()
 
 		// Dispatch next wave asynchronously so the current caller returns immediately.
-		rn.wg.Add(1)
 		go func(b *readBatch) {
 			defer rn.wg.Done()
 			for {

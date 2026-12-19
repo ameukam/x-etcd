@@ -4,7 +4,9 @@
 
 ## Open correctness issue
 
-During validation of the handoff, `TestRaftLinearizabilityCASAndReadsUnderLeaderFailover` reported a Go data race between `Server.Range` and `Server.Stop`. The history checker accepted the recorded operations. That does not rule out a race. A subsequent gate passed without a server change. **The race remains unresolved.** Investigate before collecting new measurements.
+During validation of the handoff, `TestRaftLinearizabilityCASAndReadsUnderLeaderFailover` reported a Go data race between `Server.Range` and `Server.Stop`. The history checker accepted the recorded operations. That does not rule out a race. A subsequent gate passed without a server change. On 2026-12-15 the report reproduced in 1 of 50 processes; the pair is `sync.WaitGroup` misuse in `raftNode`: `linearizableRead` could call `wg.Add` from zero after `stop`'s `wg.Wait`. `stop` now sets `readStopped` under `readBatchMu` before `Wait`, and reads check it under the same lock. `TestRaftStopExcludesLaterLinearizableReads` reported the race in 20 of 20 processes before the change and 0 of 20 after. This is bounded test evidence for that one pair, not a proof that shutdown is race-free. The failover test was then looped in separate `-race` processes: 3 of 200 failed at `4fddf15` with timeouts (no leader elected, seed Put deadline, final read deadline) and no race report; 0 of 200 failed at the parent `8ca72f0`; 0 of 200 failed in a repeat at `4fddf15`. The three timeouts are unexplained. Host load was not recorded in the loop that produced them. Cloud measurements taken before this change do not validate it.
+
+**Public GCP exception (2026-12-15).** The maintainer authorized one exploratory comparison against upstream etcd on kOps clusters in public GCP (`us-central1`, ceiling $50 and 4 hours), before Phase 14, using [256 KiB Pods](benchmarking/bench_256kb_pods.py). It is outside the S3NS protocol. Do not pool or compare its results with S3NS data. No resources were provisioned when this was written.
 
 After setting up the local toolchain, run the focused check from the repository root:
 

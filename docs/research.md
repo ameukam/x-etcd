@@ -22,7 +22,7 @@ These are executable probes for the [journal's proposed invariants](journal.md),
 |---|---|---|---|
 | I1 | server | `TestRaftWALAtomicReadyCutRevertsToPriorReady`, `TestRaftWALTornTailAndCompaction` | A framed cut must not expose a partial Ready. Separately test response ordering relative to actual device sync. |
 | I2 | server | `TestRaftWALSyncOffsetAndStalePebbleRecovery` | Exercise loss of a commit-only tail; not exhaustive over persisted applied-index and commit combinations. |
-| I3 | server | `TestRaftLinearizabilityCASAndReadsUnderLeaderFailover` | Indirect evidence only. A dedicated cut between a follower acknowledgement and the leader's own persistence is still needed. |
+| I3 | server | `TestRaftLinearizabilityCASAndReadsUnderLeaderFailover`, `TestRaftStopExcludesLaterLinearizableReads` | Indirect evidence only. A dedicated cut between a follower acknowledgement and the leader's own persistence is still needed. |
 | I4 | server | `TestRaftPowerLossDropsUnsyncedMVCCAndReplaysCleanly`, `TestRaftRealPebbleStrictVFSPowerLossRecovery`, `TestApplyBatchedEntryNoPrematureAppliedIndex` | Emulated sync boundaries, not physical power loss or a certification of every storage engine. |
 | I5 | server | `TestRaftWALIncomingSnapshotResetsLogSuffix`, `TestRaftCrashRecoveryMidSnapshotRestore` | Check suffix replacement and restore interruption separately from local compaction. |
 | I6 | server | `TestRaftWALTwoSegmentTermOverwriteCompact`, `TestRaftWALPreallocReopenRotationAndTornHeaderOverZeros` | Segment ordering and reopen, not all filesystem failure modes. |

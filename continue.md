@@ -8,7 +8,7 @@ See [STATE.md](STATE.md) for phase results, the unresolved shutdown race and wor
 
 Phases 9–13 ended at `0d71e562`. This is a historical checkpoint, not a required checkout. Do not reset the branch. The three-zone S3NS experiment used `a82dd2f3`, **before** the [watch registration fix](docs/compatibility.md#watch-creation-counterexample) in `0a97e7ed`. The fix passed local checks, not a repeat cloud trial.
 
-**Open correctness issue:** the handoff gate reported a data race between `Server.Range` and `Server.Stop` in `TestRaftLinearizabilityCASAndReadsUnderLeaderFailover`. The history checker accepted the operations, but the race detector failed the run. A later pass does not resolve it. Treat investigation as a prerequisite to new measurements, not part of this proposal.
+**Open correctness issue:** the handoff gate reported a data race between `Server.Range` and `Server.Stop` in `TestRaftLinearizabilityCASAndReadsUnderLeaderFailover`. The history checker accepted the operations, but the race detector failed the run. A later pass does not resolve it. **Status 2026-12-15:** attributed to `wg.Add` after `wg.Wait` in `raftNode.linearizableRead` and fixed with `readStopped` under `readBatchMu`; regression test `TestRaftStopExcludesLaterLinearizableReads` (20 of 20 race reports before, 0 of 20 after, `-race`). Loops of the failover test: 3 of 400 processes with the fix failed with unexplained timeouts, 0 of 200 on the parent, no race report in any; see [STATE.md](STATE.md).
 
 ## Next task — propose one experiment, then stop
 

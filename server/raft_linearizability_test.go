@@ -499,6 +499,49 @@ func TestRaftLinearizabilityCASAndReadsUnderLeaderFailover(t *testing.T) {
 	h.finish(t, seedResp.Header.Revision, 1, srvs[(leaderIdx+1)%3], srvs[(leaderIdx+2)%3])
 }
 
+// A read arriving after raftNode.stop must not start work tracked by the node's
+// WaitGroup: Add from zero after stop's Wait is WaitGroup misuse. The race
+// detector models that pair only when Wait had to block, so one token keeps
+// the counter positive until stop is waiting. After stopCh closes the readers
+// and the token holder only sleep: any later synchronization with the stopping
+// goroutine would hide the report. Without -race only the errors are checked.
+func TestRaftStopExcludesLaterLinearizableReads(t *testing.T) {
+	s := restartHistoryVoter(t, t.TempDir(), nil)
+	rn := s.raft
+	req := &pb.RangeRequest{Key: []byte("/stop-read")}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	_, err := s.Range(ctx, req)
+	cancel()
+	if err != nil {
+		t.Fatalf("linearizable read before stop: %v", err)
+	}
+
+	rn.wg.Add(1) // legal: the counter is already positive while the node runs
+	go func() {
+		<-rn.stopCh
+		time.Sleep(100 * time.Millisecond) // stop has reached Wait
+		rn.wg.Done()
+	}()
+	var readers sync.WaitGroup
+	var succeeded atomic.Int64
+	for range 8 {
+		readers.Go(func() {
+			<-rn.stopCh
+			time.Sleep(400 * time.Millisecond) // Wait has returned
+			for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); {
+				if _, err := s.Range(context.Background(), req); err == nil {
+					succeeded.Add(1)
+				}
+			}
+		})
+	}
+	rn.stop()
+	readers.Wait()
+	if n := succeeded.Load(); n != 0 {
+		t.Fatalf("%d linearizable reads succeeded on a stopped node", n)
+	}
+}
+
 // tcpPartitionProxy forwards TCP connections to a target address and can blackhole
 // all traffic on demand to simulate a live network partition without stopping the node.
 type tcpPartitionProxy struct {
