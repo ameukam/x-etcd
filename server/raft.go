@@ -21,6 +21,7 @@ import (
 	"time"
 
 	pb "github.com/ameukam/x-etcd/internal/api/etcdserverpb"
+	"github.com/ameukam/x-etcd/internal/api/rpctypes"
 	"github.com/ameukam/x-etcd/internal/api/wire"
 	"github.com/golang/snappy"
 	"go.etcd.io/raft/v3"
@@ -318,6 +319,7 @@ type raftNode struct {
 	peerTLS      *tls.Config
 
 	mu           sync.Mutex
+	confChangeMu sync.Mutex // etcd/raft drops concurrent ConfChanges while pendingConfIndex is unapplied
 	pending      map[requestID]chan applyResult
 	readWaiters  map[string]chan uint64
 	applyWaiters []applyWaiter
@@ -443,32 +445,22 @@ func recoverRaftStorage(be storage.Backend) (*raft.MemoryStorage, []*raftpb.Entr
 }
 
 func newRaftNode(s *Server, cfg Config) (*raftNode, error) {
-	senders := make(map[uint64]*peerSender, len(cfg.InitialCluster))
-	raftPeers := make([]raft.Peer, 0, len(cfg.InitialCluster))
-	for _, p := range cfg.InitialCluster {
-		raftPeers = append(raftPeers, raft.Peer{ID: p.ID})
-		if p.ID != cfg.MemberID {
-			senders[p.ID] = &peerSender{
-				id:     p.ID,
-				addr:   p.PeerAddr,
-				prioCh: make(chan []byte, 128),
-				ch:     make(chan []byte, 512),
-				stopCh: make(chan struct{}),
-			}
-		}
+	walRoot := cfg.Backend.WALDir
+	if walRoot == "" && cfg.Backend.Dir != "" &&
+		(cfg.Backend.Type == "" || cfg.Backend.Type == "pebble" || cfg.Backend.Type == "badger" || cfg.Backend.Type == "rocksdb") {
+		walRoot = cfg.Backend.Dir
 	}
-	for _, m := range s.membership.list() {
-		if m.ID != cfg.MemberID && len(m.PeerURLs) > 0 {
-			if _, exists := senders[m.ID]; !exists {
-				addr := strings.TrimPrefix(strings.TrimPrefix(m.PeerURLs[0], "http://"), "https://")
-				senders[m.ID] = &peerSender{
-					id:     m.ID,
-					addr:   addr,
-					prioCh: make(chan []byte, 128),
-					ch:     make(chan []byte, 512),
-					stopCh: make(chan struct{}),
-				}
-			}
+
+	if cfg.ForceNewCluster {
+		if err := clearRaftState(s.backend, walRoot); err != nil {
+			return nil, fmt.Errorf("raft force-new-cluster reset: %w", err)
+		}
+		peerURLs := cfg.AdvertisePeerURLs
+		if len(peerURLs) == 0 && cfg.PeerAddr != "" {
+			peerURLs = []string{peerURLFromPeer(Peer{PeerAddr: cfg.PeerAddr}, cfg.PeerTLS != nil)}
+		}
+		if err := s.membership.forceSelf(cfg.MemberID, cfg.Name, peerURLs, cfg.AdvertiseClientURLs); err != nil {
+			return nil, fmt.Errorf("raft force-new-cluster membership: %w", err)
 		}
 	}
 
@@ -478,11 +470,6 @@ func newRaftNode(s *Server, cfg Config) (*raftNode, error) {
 	}
 
 	var wal *raftWAL
-	walRoot := cfg.Backend.WALDir
-	if walRoot == "" && cfg.Backend.Dir != "" &&
-		(cfg.Backend.Type == "" || cfg.Backend.Type == "pebble" || cfg.Backend.Type == "badger" || cfg.Backend.Type == "rocksdb") {
-		walRoot = cfg.Backend.Dir
-	}
 	if walRoot != "" {
 		var walRep walReplay
 		wal, walRep, err = openRaftWALWithFS(filepath.Join(walRoot, "raft-wal"), cfg.Backend.PebbleFS)
@@ -611,7 +598,6 @@ func newRaftNode(s *Server, cfg Config) (*raftNode, error) {
 	rn := &raftNode{
 		id:            cfg.MemberID,
 		tickInterval:  hbInterval,
-		senders:       senders,
 		storage:       rs,
 		wal:           wal,
 		server:        s,
@@ -645,8 +631,77 @@ func newRaftNode(s *Server, cfg Config) (*raftNode, error) {
 			rn.confState = proto.Clone(snap.Metadata.ConfState).(*raftpb.ConfState)
 		}
 	}
-	var lc net.ListenConfig
-	lis, err := lc.Listen(context.Background(), "tcp", cfg.PeerAddr)
+	joinExisting := !hasState && !cfg.ForceNewCluster && strings.TrimSpace(cfg.InitialClusterState) == "existing"
+	if hasState {
+		if cfg.InitialClusterState == "existing" || cfg.MemberID == 0 {
+			if id, ok, idErr := loadClusterIdentity(s.backend); idErr == nil && ok {
+				cfg.ClusterID = id.ClusterID
+				cfg.MemberID = id.MemberID
+				s.cfg.ClusterID = id.ClusterID
+				s.cfg.MemberID = id.MemberID
+				rc.ID = id.MemberID
+				rn.id = id.MemberID
+			}
+		}
+	} else if joinExisting {
+		resp, qerr := queryExistingCluster(cfg)
+		if qerr != nil {
+			stopCancel()
+			if wal != nil {
+				_ = wal.Close()
+			}
+			return nil, qerr
+		}
+		cfg.ClusterID = resp.ClusterID
+		cfg.MemberID = resp.MemberID
+		s.cfg.ClusterID = resp.ClusterID
+		s.cfg.MemberID = resp.MemberID
+		rc.ID = resp.MemberID
+		rn.id = resp.MemberID
+		s.membership.replaceAll(storedMembersToPB(resp.Members))
+		_ = saveClusterIdentity(s.backend, clusterIdentity{ClusterID: cfg.ClusterID, MemberID: cfg.MemberID})
+	} else {
+		_ = saveClusterIdentity(s.backend, clusterIdentity{ClusterID: cfg.ClusterID, MemberID: cfg.MemberID})
+	}
+
+	senders := make(map[uint64]*peerSender, len(cfg.InitialCluster))
+	raftPeers := make([]raft.Peer, 0, len(cfg.InitialCluster))
+	if cfg.ForceNewCluster {
+		raftPeers = append(raftPeers, raft.Peer{ID: cfg.MemberID})
+	} else if !joinExisting {
+		for _, p := range cfg.InitialCluster {
+			raftPeers = append(raftPeers, raft.Peer{ID: p.ID})
+			if p.ID != cfg.MemberID {
+				addr := p.PeerAddr
+				if p.PeerURL != "" {
+					addr = p.PeerURL
+				}
+				senders[p.ID] = &peerSender{
+					id:     p.ID,
+					addr:   addr,
+					prioCh: make(chan []byte, 128),
+					ch:     make(chan []byte, 512),
+					stopCh: make(chan struct{}),
+				}
+			}
+		}
+	}
+	for _, m := range s.membership.list() {
+		if m.ID != cfg.MemberID && len(m.PeerURLs) > 0 {
+			if _, exists := senders[m.ID]; !exists {
+				senders[m.ID] = &peerSender{
+					id:     m.ID,
+					addr:   m.PeerURLs[0],
+					prioCh: make(chan []byte, 128),
+					ch:     make(chan []byte, 512),
+					stopCh: make(chan struct{}),
+				}
+			}
+		}
+	}
+	rn.senders = senders
+
+	lis, err := listenEndpoint(cfg.PeerAddr)
 	if err != nil {
 		stopCancel()
 		if wal != nil {
@@ -661,17 +716,40 @@ func newRaftNode(s *Server, cfg Config) (*raftNode, error) {
 	rn.peerLis = lis
 	if hasState {
 		rn.node = raft.RestartNode(rc)
+		// Collect removed IDs so replay skips only rejected duplicate adds (never in membership or removed).
+		removedIDs := make(map[uint64]struct{})
+		for _, ent := range recoveredEntries {
+			if ent.GetIndex() <= applied && ent.GetType() == raftpb.EntryConfChange {
+				var cc raftpb.ConfChange
+				if proto.Unmarshal(ent.Data, &cc) == nil && cc.GetType() == raftpb.ConfChangeRemoveNode {
+					removedIDs[cc.GetNodeId()] = struct{}{}
+				}
+			}
+		}
+		currentMembers := make(map[uint64]struct{})
+		for _, m := range s.membership.list() {
+			currentMembers[m.ID] = struct{}{}
+		}
 		// Restore cluster voter configuration from already-applied ConfChange entries.
 		for _, ent := range recoveredEntries {
 			if ent.GetIndex() <= applied && ent.GetType() == raftpb.EntryConfChange {
 				var cc raftpb.ConfChange
 				if proto.Unmarshal(ent.Data, &cc) == nil {
+					if (cc.GetType() == raftpb.ConfChangeAddNode || cc.GetType() == raftpb.ConfChangeAddLearnerNode) && len(cc.Context) > 0 {
+						_, inCurrent := currentMembers[cc.GetNodeId()]
+						_, wasRemoved := removedIDs[cc.GetNodeId()]
+						if !inCurrent && !wasRemoved {
+							continue
+						}
+					}
 					if cs := rn.node.ApplyConfChange(&cc); cs != nil {
 						rn.confState = proto.Clone(cs).(*raftpb.ConfState)
 					}
 				}
 			}
 		}
+	} else if joinExisting {
+		rn.node = raft.RestartNode(rc)
 	} else {
 		rn.node = raft.StartNode(rc, raftPeers)
 	}
@@ -780,12 +858,20 @@ func (rn *raftNode) persistReady(rd raft.Ready) error {
 }
 
 func (rn *raftNode) start() {
+	needPublish := rn.server.cfg.InitialClusterState == "existing" || len(rn.server.cfg.AdvertiseClientURLs) > 0
 	rn.sendersMu.RLock()
-	rn.wg.Add(4 + len(rn.senders))
+	nGoroutines := 4 + len(rn.senders)
+	if needPublish {
+		nGoroutines++
+	}
+	rn.wg.Add(nGoroutines)
 	go rn.acceptLoop()
 	go rn.runLoop()
 	go rn.applyLoop()
 	go rn.proposeLoop()
+	if needPublish {
+		go rn.publishSelfLoop()
+	}
 	for _, ps := range rn.senders {
 		go rn.senderLoop(ps)
 	}
@@ -796,18 +882,26 @@ func (rn *raftNode) addPeer(id uint64, peerURL string) {
 	if id == 0 || id == rn.id || peerURL == "" || rn.stopped.Load() {
 		return
 	}
-	addr := strings.TrimPrefix(strings.TrimPrefix(peerURL, "http://"), "https://")
 	rn.sendersMu.Lock()
 	defer rn.sendersMu.Unlock()
 	if rn.stopped.Load() {
 		return
 	}
-	if _, exists := rn.senders[id]; exists {
+	if existing, exists := rn.senders[id]; exists {
+		existing.mu.Lock()
+		if existing.addr != peerURL {
+			existing.addr = peerURL
+			if existing.conn != nil {
+				_ = existing.conn.Close()
+				existing.conn = nil
+			}
+		}
+		existing.mu.Unlock()
 		return
 	}
 	ps := &peerSender{
 		id:     id,
-		addr:   addr,
+		addr:   peerURL,
 		prioCh: make(chan []byte, 128),
 		ch:     make(chan []byte, 512),
 		stopCh: make(chan struct{}),
@@ -901,6 +995,10 @@ func (rn *raftNode) handlePeerConn(conn net.Conn) {
 			rn.handleHashKVFrame(br, conn)
 			return
 		}
+		if n == joinQueryFrameMagic {
+			rn.handleJoinQueryFrame(br, conn)
+			return
+		}
 		var payload []byte
 		if n == chunkedFrameMagic {
 			var buf bytes.Buffer
@@ -958,6 +1056,11 @@ func (rn *raftNode) handlePeerConn(conn net.Conn) {
 		if rn.stopped.Load() {
 			return
 		}
+		// Drop self-addressed or misrouted frames (e.g. reused peer address after member replacement)
+		// before stepping etcd/raft, which panics on From == self.
+		if msg.GetFrom() == rn.id || (msg.GetTo() != 0 && msg.GetTo() != rn.id) {
+			continue
+		}
 		ctx, cancel := context.WithTimeout(rn.stopCtx, 2*time.Second)
 		stepErr := rn.node.Step(ctx, &msg)
 		cancel()
@@ -988,14 +1091,7 @@ func (rn *raftNode) handleHashKVFrame(r io.Reader, conn net.Conn) {
 }
 
 func (rn *raftNode) queryPeerHashKV(ctx context.Context, addr string, rev int64) (hash uint32, hashRev, compactRev int64, err error) {
-	d := net.Dialer{Timeout: 2 * time.Second}
-	var c net.Conn
-	if rn.peerTLS != nil {
-		td := tls.Dialer{NetDialer: &d, Config: rn.peerTLS}
-		c, err = td.DialContext(ctx, "tcp", addr)
-	} else {
-		c, err = d.DialContext(ctx, "tcp", addr)
-	}
+	c, err := dialPeerConn(ctx, addr, rn.peerTLS)
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -1097,15 +1193,7 @@ func (rn *raftNode) sendSnapshotMsg(to uint64, addr string, raw []byte) {
 		rn.node.ReportSnapshot(to, raft.SnapshotFailure)
 		return
 	}
-	d := net.Dialer{Timeout: 2 * time.Second}
-	var c net.Conn
-	var err error
-	if rn.peerTLS != nil {
-		td := tls.Dialer{NetDialer: &d, Config: rn.peerTLS}
-		c, err = td.DialContext(rn.stopCtx, "tcp", addr)
-	} else {
-		c, err = d.DialContext(rn.stopCtx, "tcp", addr)
-	}
+	c, err := dialPeerConn(rn.stopCtx, addr, rn.peerTLS)
 	if err != nil {
 		if !rn.stopped.Load() {
 			rn.node.ReportUnreachable(to)
@@ -1220,15 +1308,7 @@ func (rn *raftNode) senderLoop(ps *peerSender) {
 		ps.mu.Lock()
 		conn := ps.conn
 		if conn == nil {
-			d := net.Dialer{Timeout: 2 * time.Second}
-			var c net.Conn
-			var err error
-			if rn.peerTLS != nil {
-				td := tls.Dialer{NetDialer: &d, Config: rn.peerTLS}
-				c, err = td.DialContext(rn.stopCtx, "tcp", ps.addr)
-			} else {
-				c, err = d.DialContext(rn.stopCtx, "tcp", ps.addr)
-			}
+			c, err := dialPeerConn(rn.stopCtx, ps.addr, rn.peerTLS)
 			if err != nil {
 				ps.mu.Unlock()
 				rn.reportUnreachableAsync(ps.id)
@@ -2015,6 +2095,11 @@ func (rn *raftNode) propose(ctx context.Context, kind raftOpKind, payload []byte
 }
 
 func (rn *raftNode) proposeConfChange(ctx context.Context, ccType raftpb.ConfChangeType, cmd clusterCommand) (applyResult, error) {
+	rn.confChangeMu.Lock()
+	defer rn.confChangeMu.Unlock()
+	if cmd.Op == "add" && rn.server.membership.findByPeerURLs(cmd.PeerURLs) != nil {
+		return applyResult{}, rpctypes.ErrPeerURLExist
+	}
 	id := newRequestID()
 	cmd.Request = id
 	ctxData, err := json.Marshal(cmd)
@@ -2157,9 +2242,6 @@ func (rn *raftNode) applyCommittedEntries(entries []*raftpb.Entry) bool {
 		case raftpb.EntryConfChange:
 			var cc raftpb.ConfChange
 			if proto.Unmarshal(ent.Data, &cc) == nil {
-				if cs := rn.node.ApplyConfChange(&cc); cs != nil {
-					rn.confState = proto.Clone(cs).(*raftpb.ConfState)
-				}
 				if len(cc.Context) > 0 {
 					var cmd clusterCommand
 					var res applyResult
@@ -2168,15 +2250,23 @@ func (rn *raftNode) applyCommittedEntries(entries []*raftpb.Entry) bool {
 					} else {
 						mem, err := rn.server.membership.apply(cmd, &appliedOp)
 						res.resp, res.rev, res.err = mem, rn.server.store.Rev(), err
-						if err == nil {
-							switch cmd.Op {
-							case "add":
-								if len(cmd.PeerURLs) > 0 {
-									rn.addPeer(cmd.ID, cmd.PeerURLs[0])
-								}
-							case "remove":
-								rn.removePeer(cmd.ID)
+					}
+					if res.err == nil {
+						if cs := rn.node.ApplyConfChange(&cc); cs != nil {
+							rn.confState = proto.Clone(cs).(*raftpb.ConfState)
+						}
+						switch cmd.Op {
+						case "add":
+							if len(cmd.PeerURLs) > 0 {
+								rn.addPeer(cmd.ID, cmd.PeerURLs[0])
 							}
+						case "remove":
+							rn.removePeer(cmd.ID)
+						}
+					} else if !mvcc.IsBackendError(res.err) {
+						// Clear etcd/raft pendingConfIndex without mutating ConfState on rejected ConfChange.
+						if cs := rn.node.ApplyConfChange(&raftpb.ConfChange{}); cs != nil {
+							rn.confState = proto.Clone(cs).(*raftpb.ConfState)
 						}
 					}
 					rn.mu.Lock()
@@ -2192,6 +2282,9 @@ func (rn *raftNode) applyCommittedEntries(entries []*raftpb.Entry) bool {
 						return false
 					}
 					break
+				}
+				if cs := rn.node.ApplyConfChange(&cc); cs != nil {
+					rn.confState = proto.Clone(cs).(*raftpb.ConfState)
 				}
 			}
 			if err := rn.server.backend.Batch([]storage.WriteOp{appliedOp}); err != nil {
@@ -2368,6 +2461,9 @@ func (rn *raftNode) applyEntry(data []byte, appliedOp *storage.WriteOp) bool {
 		} else {
 			mem, err := rn.server.membership.apply(cc, appliedOp)
 			res.resp, res.rev, res.err = mem, rn.server.store.Rev(), err
+			if err == nil && cc.Op == "update" && len(cc.PeerURLs) > 0 {
+				rn.addPeer(cc.ID, cc.PeerURLs[0])
+			}
 		}
 	}
 

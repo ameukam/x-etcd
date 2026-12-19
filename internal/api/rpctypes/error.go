@@ -39,6 +39,7 @@ var (
 	ErrGRPCLeaseTTLTooLarge       = status.Error(codes.OutOfRange, "etcdserver: too large lease TTL")
 	ErrGRPCWatchCanceled          = status.Error(codes.Canceled, "etcdserver: watch canceled")
 	ErrGRPCMemberExist            = status.Error(codes.FailedPrecondition, "etcdserver: member ID already exist")
+	ErrGRPCPeerURLExist           = status.Error(codes.FailedPrecondition, "etcdserver: Peer URLs already exists")
 	ErrGRPCMemberNotFound         = status.Error(codes.NotFound, "etcdserver: member not found")
 	ErrGRPCMemberNotLearner       = status.Error(codes.FailedPrecondition, "etcdserver: can only promote a learner member")
 	ErrGRPCRootUserNotExist       = status.Error(codes.FailedPrecondition, "etcdserver: root user does not exist")
@@ -88,6 +89,7 @@ var (
 	ErrLeaseTTLTooLarge       = toEtcdErr(ErrGRPCLeaseTTLTooLarge)
 	ErrWatchCanceled          = toEtcdErr(ErrGRPCWatchCanceled)
 	ErrMemberExist            = toEtcdErr(ErrGRPCMemberExist)
+	ErrPeerURLExist           = toEtcdErr(ErrGRPCPeerURLExist)
 	ErrMemberNotFound         = toEtcdErr(ErrGRPCMemberNotFound)
 	ErrMemberNotLearner       = toEtcdErr(ErrGRPCMemberNotLearner)
 	ErrRootUserNotExist       = toEtcdErr(ErrGRPCRootUserNotExist)
@@ -122,7 +124,7 @@ func init() {
 		ErrEmptyKey, ErrKeyNotFound, ErrValueProvided, ErrLeaseProvided,
 		ErrTooManyOps, ErrDuplicateKey, ErrInvalidSortOption, ErrCompacted,
 		ErrFutureRev, ErrNoSpace, ErrLeaseNotFound, ErrLeaseExist,
-		ErrLeaseTTLTooLarge, ErrWatchCanceled, ErrMemberExist, ErrMemberNotFound,
+		ErrLeaseTTLTooLarge, ErrWatchCanceled, ErrMemberExist, ErrPeerURLExist, ErrMemberNotFound,
 		ErrMemberNotLearner, ErrRootUserNotExist, ErrRootRoleNotExist,
 		ErrUserAlreadyExist, ErrUserEmpty, ErrUserNotFound, ErrRoleAlreadyExist,
 		ErrRoleNotFound, ErrRoleEmpty, ErrAuthFailed, ErrPermissionNotGiven,

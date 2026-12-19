@@ -237,10 +237,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"health": "true", "reason": ""})
 }
 
+func (s *Server) serverVersion() string {
+	if s.cfg.ServerVersion != "" {
+		return s.cfg.ServerVersion
+	}
+	return "3.7.3-xetcd"
+}
+
 func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{
-		"etcdserver":  "3.7.3-xetcd",
+		"etcdserver":  s.serverVersion(),
 		"etcdcluster": "3.7.0",
 	})
 }

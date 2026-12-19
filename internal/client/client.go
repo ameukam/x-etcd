@@ -173,6 +173,9 @@ func New(cfg Config) (*Client, error) {
 	eps := make([]*epConn, 0, len(cfg.Endpoints))
 	for _, raw := range cfg.Endpoints {
 		addr := strings.TrimPrefix(strings.TrimPrefix(raw, "http://"), "https://")
+		if strings.HasPrefix(addr, "unixs://") {
+			addr = "unix://" + strings.TrimPrefix(addr, "unixs://")
+		}
 		cc, err := grpc.NewClient(addr, dialOpts...)
 		if err != nil {
 			for _, e := range eps {

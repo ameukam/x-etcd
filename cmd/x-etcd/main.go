@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -14,6 +13,9 @@ import (
 	"github.com/ameukam/x-etcd/server"
 	"github.com/ameukam/x-etcd/storage"
 )
+
+// defaultVersion can be set at build time via -ldflags="-X main.defaultVersion=3.7.4".
+var defaultVersion string
 
 type multiStringFlag []string
 
@@ -24,60 +26,84 @@ func (m *multiStringFlag) Set(v string) error {
 }
 func main() {
 	var (
-		name            = flag.String("name", "default", "member name")
-		listenClient    = flag.String("listen-client-urls", "127.0.0.1:2379", "gRPC client listen address")
-		listenPeer      = flag.String("listen-peer-urls", "", "Raft peer listen address (multi-node)")
-		listenMetrics   = flag.String("listen-metrics-urls", "", "HTTP /livez, /readyz, /health, /metrics listen address")
-		clusterFlag     = flag.String("initial-cluster", "", "comma-separated id=name=peerAddr entries")
-		clusterID       = flag.Uint64("cluster-id", 1, "cluster ID")
-		memberID        = flag.Uint64("member-id", 1, "member ID")
-		backend         = flag.String("backend", "pebble", "storage backend: pebble|badger|rocksdb|gcs|spanner|memory")
-		dataDir         = flag.String("data-dir", "./x-etcd-data", "local data directory")
-		walDir          = flag.String("wal-dir", "", "optional separate WAL directory for I/O isolation (Pebble)")
-		gcsBucket       = flag.String("gcs-bucket", "", "GCS bucket name (when --backend=gcs)")
-		gcsPrefix       = flag.String("gcs-prefix", "", "GCS object prefix")
-		gcsEndpoint     = flag.String("gcs-endpoint", "", "optional GCS emulator endpoint URL")
-		gcsAutoCkpt     = flag.Int("gcs-auto-checkpoint-segs", 1000, "GCS background auto-checkpoint interval in .seg count (<0 disables)")
-		spannerDB       = flag.String("spanner-database", "", "Spanner database path (when --backend=spanner)")
-		spannerEP       = flag.String("spanner-endpoint", "", "optional Spanner emulator host:port")
-		quotaBytes      = flag.Int64("quota-backend-bytes", 2*1024*1024*1024, "storage quota in bytes (0 disables)")
-		maxReqBytes     = flag.Int("max-request-bytes", 1572864, "maximum Put/Txn request size in bytes (0 disables)")
-		maxConcRanges   = flag.Int("max-concurrent-ranges", 0, "maximum concurrent Range/RangeStream RPCs (0 unlimited)")
-		maxConcStreams  = flag.Uint("max-concurrent-streams", 2048, "HTTP/2 max concurrent streams per client connection")
-		corruptCheck    = flag.Duration("corrupt-check-time", 0, "periodic local CRC32C + cross-peer HashKV check interval (0 disables)")
-		featureGates    = flag.String("feature-gates", "", "comma-separated KEP-4578 feature gates (e.g. RangeStream=true,InitialCorruptCheck=true)")
-		autoCompactMode = flag.String("auto-compaction-mode", "", "auto-compaction mode: periodic|revision")
-		autoCompactRet  = flag.String("auto-compaction-retention", "", "auto-compaction retention (e.g. 1h, 5m, or 1000)")
-		autoCompactMin  = flag.Int64("auto-compaction-min-revisions", 0, "minimum revision history floor for auto-compaction")
-		certFile        = flag.String("cert-file", "", "client TLS server certificate PEM file")
-		keyFile         = flag.String("key-file", "", "client TLS server private key PEM file")
-		caFile          = flag.String("trusted-ca-file", "", "client TLS trusted CA PEM file (enables client mTLS)")
-		peerCertFile    = flag.String("peer-cert-file", "", "Raft peer TLS certificate PEM file")
-		peerKeyFile     = flag.String("peer-key-file", "", "Raft peer TLS private key PEM file")
-		peerCAFile      = flag.String("peer-trusted-ca-file", "", "Raft peer trusted CA PEM file (enables peer mTLS)")
-		insecurePeer    = flag.Bool("insecure-peer", false, "allow plaintext Raft peer traffic in multi-node clusters")
-		heartbeatMs     = flag.Int("heartbeat-interval", 100, "Raft heartbeat interval in milliseconds")
-		electionMs      = flag.Int("election-timeout", 1000, "Raft election timeout in milliseconds")
-		enablePprof     = flag.Bool("enable-pprof", false, "enable /debug/pprof/* handlers on the metrics HTTP server")
-		storagePools    multiStringFlag
+		name               = flag.String("name", "default", "member name")
+		listenClient       = flag.String("listen-client-urls", "127.0.0.1:2379", "gRPC+HTTP client listen address(es)")
+		listenPeer         = flag.String("listen-peer-urls", "", "Raft peer listen address(es)")
+		listenMetrics      = flag.String("listen-metrics-urls", "", "HTTP /livez, /readyz, /health, /metrics listen address")
+		advClientURLs      = flag.String("advertise-client-urls", "", "comma-separated advertised client URLs")
+		advPeerURLs        = flag.String("initial-advertise-peer-urls", "", "comma-separated advertised peer URLs")
+		clusterFlag        = flag.String("initial-cluster", "", "comma-separated name=url or id=name=addr entries")
+		clusterState       = flag.String("initial-cluster-state", "new", "initial cluster state: new|existing")
+		clusterToken       = flag.String("initial-cluster-token", "", "initial cluster token for deterministic IDs")
+		forceNewCluster    = flag.Bool("force-new-cluster", false, "rewrite Raft membership to self only (backup restore)")
+		serverVersion      = flag.String("version", defaultVersion, "reported etcdserver version (default 3.7.3-xetcd)")
+		clusterID          = flag.Uint64("cluster-id", 1, "cluster ID")
+		memberID           = flag.Uint64("member-id", 1, "member ID")
+		backend            = flag.String("backend", "pebble", "storage backend: pebble|badger|rocksdb|gcs|spanner|memory")
+		dataDir            = flag.String("data-dir", "./x-etcd-data", "local data directory")
+		walDir             = flag.String("wal-dir", "", "optional separate WAL directory for I/O isolation (Pebble)")
+		gcsBucket          = flag.String("gcs-bucket", "", "GCS bucket name (when --backend=gcs)")
+		gcsPrefix          = flag.String("gcs-prefix", "", "GCS object prefix")
+		gcsEndpoint        = flag.String("gcs-endpoint", "", "optional GCS emulator endpoint URL")
+		gcsAutoCkpt        = flag.Int("gcs-auto-checkpoint-segs", 1000, "GCS background auto-checkpoint interval in .seg count (<0 disables)")
+		spannerDB          = flag.String("spanner-database", "", "Spanner database path (when --backend=spanner)")
+		spannerEP          = flag.String("spanner-endpoint", "", "optional Spanner emulator host:port")
+		quotaBytes         = flag.Int64("quota-backend-bytes", 2*1024*1024*1024, "storage quota in bytes (0 disables)")
+		maxReqBytes        = flag.Int("max-request-bytes", 1572864, "maximum Put/Txn request size in bytes (0 disables)")
+		maxConcRanges      = flag.Int("max-concurrent-ranges", 0, "maximum concurrent Range/RangeStream RPCs (0 unlimited)")
+		maxConcStreams     = flag.Uint("max-concurrent-streams", 2048, "HTTP/2 max concurrent streams per client connection")
+		corruptCheck       = flag.Duration("corrupt-check-time", 0, "periodic local CRC32C + cross-peer HashKV check interval (0 disables)")
+		featureGates       = flag.String("feature-gates", "", "comma-separated KEP-4578 feature gates (e.g. RangeStream=true,InitialCorruptCheck=true)")
+		autoCompactMode    = flag.String("auto-compaction-mode", "", "auto-compaction mode: periodic|revision")
+		autoCompactRet     = flag.String("auto-compaction-retention", "", "auto-compaction retention (e.g. 1h, 5m, or 1000)")
+		autoCompactMin     = flag.Int64("auto-compaction-min-revisions", 0, "minimum revision history floor for auto-compaction")
+		certFile           = flag.String("cert-file", "", "client TLS server certificate PEM file")
+		keyFile            = flag.String("key-file", "", "client TLS server private key PEM file")
+		caFile             = flag.String("trusted-ca-file", "", "client TLS trusted CA PEM file (enables client mTLS)")
+		clientCertAuth     = flag.Bool("client-cert-auth", false, "upstream etcd compat (mTLS enabled when --trusted-ca-file is set)")
+		peerCertFile       = flag.String("peer-cert-file", "", "Raft peer TLS certificate PEM file")
+		peerKeyFile        = flag.String("peer-key-file", "", "Raft peer TLS private key PEM file")
+		peerCAFile         = flag.String("peer-trusted-ca-file", "", "Raft peer trusted CA PEM file (enables peer mTLS)")
+		peerClientCertAuth = flag.Bool("peer-client-cert-auth", false, "upstream etcd compat (peer mTLS enabled when --peer-trusted-ca-file is set)")
+		insecurePeer       = flag.Bool("insecure-peer", false, "allow plaintext Raft peer traffic in multi-node clusters")
+		heartbeatMs        = flag.Int("heartbeat-interval", 100, "Raft heartbeat interval in milliseconds")
+		electionMs         = flag.Int("election-timeout", 1000, "Raft election timeout in milliseconds")
+		enablePprof        = flag.Bool("enable-pprof", false, "enable /debug/pprof/* handlers on the metrics HTTP server")
+		initCorruptCheck   = flag.Bool("experimental-initial-corrupt-check", false, "enable initial corruption check on startup")
+		_                  = flag.Bool("strict-reconfig-check", true, "upstream etcd compat")
+		_                  = flag.String("logger", "zap", "upstream etcd compat")
+		_                  = flag.String("log-outputs", "stdout", "upstream etcd compat")
+		_                  = flag.Bool("enable-v2", false, "upstream etcd compat")
+		_                  = flag.Uint64("snapshot-count", 10000, "upstream etcd compat")
+		storagePools       multiStringFlag
 	)
 	flag.Var(&storagePools, "storage-pool", "repeatable KEP-6546 storage pool spec: name=listenAddr=backend=dir")
 	flag.Parse()
+	if err := applyEtcdEnv(flag.CommandLine, os.LookupEnv); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(2)
+	}
+	_, _ = clientCertAuth, peerClientCertAuth
 
-	var peers []server.Peer
-	if *clusterFlag != "" {
-		for _, entry := range strings.Split(*clusterFlag, ",") {
-			parts := strings.SplitN(strings.TrimSpace(entry), "=", 3)
-			if len(parts) != 3 {
-				fmt.Fprintf(os.Stderr, "invalid --initial-cluster entry %q (want id=name=addr)\n", entry)
-				os.Exit(2)
+	explicitFlags := make(map[string]bool)
+	flag.CommandLine.Visit(func(f *flag.Flag) { explicitFlags[f.Name] = true })
+
+	peers, derivedClusterID, explicitIDs, err := parseInitialCluster(*clusterFlag, *clusterToken)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(2)
+	}
+	if !explicitIDs && len(peers) > 0 {
+		if !explicitFlags["cluster-id"] && os.Getenv("ETCD_CLUSTER_ID") == "" && derivedClusterID != 0 {
+			*clusterID = derivedClusterID
+		}
+		if !explicitFlags["member-id"] && os.Getenv("ETCD_MEMBER_ID") == "" {
+			for _, p := range peers {
+				if p.Name == *name {
+					*memberID = p.ID
+					break
+				}
 			}
-			id, err := strconv.ParseUint(parts[0], 10, 64)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "invalid member id %q: %v\n", parts[0], err)
-				os.Exit(2)
-			}
-			peers = append(peers, server.Peer{ID: id, Name: parts[1], PeerAddr: parts[2]})
 		}
 	}
 
@@ -101,14 +127,37 @@ func main() {
 		os.Exit(2)
 	}
 
-	clientAddr := stripURLScheme(*listenClient)
-	peerAddr := stripURLScheme(*listenPeer)
+	clientEP := firstEndpoint(*listenClient)
+	clientAddr := clientEP
+	if !strings.HasPrefix(clientEP, "unix://") && !strings.HasPrefix(clientEP, "unixs://") {
+		clientAddr = stripURLScheme(clientEP)
+	}
+	peerEP := firstEndpoint(*listenPeer)
+	peerAddr := peerEP
+	if !strings.HasPrefix(peerEP, "unix://") && !strings.HasPrefix(peerEP, "unixs://") {
+		peerAddr = stripURLScheme(peerEP)
+	}
+	metricsEP := firstEndpoint(*listenMetrics)
+	gates := *featureGates
+	if *initCorruptCheck {
+		if gates != "" {
+			gates += ",InitialCorruptCheck=true"
+		} else {
+			gates = "InitialCorruptCheck=true"
+		}
+	}
 	cfg := server.Config{
 		Name:                       *name,
 		ListenAddr:                 clientAddr,
 		PeerAddr:                   peerAddr,
-		MetricsListenAddr:          *listenMetrics,
+		MetricsListenAddr:          metricsEP,
+		AdvertiseClientURLs:        splitCSV(*advClientURLs),
+		AdvertisePeerURLs:          splitCSV(*advPeerURLs),
 		InitialCluster:             peers,
+		InitialClusterState:        *clusterState,
+		InitialClusterToken:        *clusterToken,
+		ForceNewCluster:            *forceNewCluster,
+		ServerVersion:              *serverVersion,
 		ClusterID:                  *clusterID,
 		MemberID:                   *memberID,
 		QuotaBackendBytes:          *quotaBytes,
@@ -116,7 +165,7 @@ func main() {
 		MaxConcurrentRanges:        *maxConcRanges,
 		MaxConcurrentStreams:       uint32(*maxConcStreams),
 		CorruptCheckTime:           *corruptCheck,
-		FeatureGates:               *featureGates,
+		FeatureGates:               gates,
 		AutoCompactionMode:         *autoCompactMode,
 		AutoCompactionRetention:    *autoCompactRet,
 		AutoCompactionMinRevisions: *autoCompactMin,

@@ -12,7 +12,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 
@@ -26,16 +25,22 @@ import (
 
 // Config configures a single x-etcd server node.
 type Config struct {
-	Name              string
-	ListenAddr        string // e.g. "127.0.0.1:0"
-	PeerAddr          string // optional Raft peer listen address
-	MetricsListenAddr string // optional HTTP /livez, /readyz, /health, /version, /metrics address
-	InitialCluster    []Peer // optional multi-node cluster peers
-	ClusterID         uint64
-	MemberID          uint64
-	Backend           storage.Config
-	ClientTLS         *tls.Config
-	PeerTLS           *tls.Config
+	Name                string
+	ListenAddr          string   // e.g. "127.0.0.1:0", "https://0.0.0.0:4001", or "unixs://..."
+	PeerAddr            string   // optional Raft peer listen address
+	MetricsListenAddr   string   // optional HTTP /livez, /readyz, /health, /version, /metrics address
+	AdvertiseClientURLs []string // advertised client URLs reported in MemberList
+	AdvertisePeerURLs   []string // advertised peer URLs reported in MemberList
+	InitialCluster      []Peer   // optional Raft cluster peers (1-node or multi-node)
+	InitialClusterState string   // "new" (default) or "existing"
+	InitialClusterToken string   // optional cluster token for deterministic cluster/member IDs
+	ForceNewCluster     bool     // rewrites Raft membership to self only (used during restore)
+	ServerVersion       string   // reported by /version, Status, Downgrade (default "3.7.3-xetcd")
+	ClusterID           uint64
+	MemberID            uint64
+	Backend             storage.Config
+	ClientTLS           *tls.Config
+	PeerTLS             *tls.Config
 
 	// QuotaBackendBytes enforces a storage space ceiling; 0 disables quota enforcement.
 	QuotaBackendBytes int64
@@ -75,6 +80,7 @@ type Peer struct {
 	ID       uint64
 	Name     string
 	PeerAddr string
+	PeerURL  string // optional full URL (e.g. "https://etcd-a.internal:2380")
 }
 
 type alarmKey struct {
@@ -121,10 +127,12 @@ type Server struct {
 	corruptStop     chan struct{}
 	corruptWg       sync.WaitGroup
 
-	grpcSrv *grpc.Server
-	lis     net.Listener
-	httpSrv *http.Server
-	httpLis net.Listener
+	grpcSrv       *grpc.Server
+	clientHTTPSrv *http.Server
+	mux           *clientMux
+	lis           net.Listener
+	httpSrv       *http.Server
+	httpLis       net.Listener
 }
 
 func New(cfg Config) (*Server, error) {
@@ -180,7 +188,7 @@ func New(cfg Config) (*Server, error) {
 		_ = be.Close()
 		return nil, err
 	}
-	if len(cfg.InitialCluster) > 1 && cfg.PeerAddr != "" {
+	if cfg.PeerAddr != "" && (len(cfg.InitialCluster) >= 1 || cfg.InitialClusterState == "existing") {
 		s.raft, err = newRaftNode(s, cfg)
 		if err != nil {
 			_ = be.Close()
@@ -207,14 +215,21 @@ func (s *Server) Start() error {
 			return err
 		}
 	}
-	var lc net.ListenConfig
-	lis, err := lc.Listen(context.Background(), "tcp", s.cfg.ListenAddr)
+	lis, err := listenEndpoint(s.cfg.ListenAddr)
 	if err != nil {
 		return err
 	}
 	s.lis = lis
 	if m, ok := s.membership.members[s.cfg.MemberID]; ok {
-		m.ClientURLs = []string{"http://" + lis.Addr().String()}
+		if len(s.cfg.AdvertiseClientURLs) > 0 {
+			m.ClientURLs = append([]string(nil), s.cfg.AdvertiseClientURLs...)
+		} else if len(m.ClientURLs) == 0 {
+			scheme := "http://"
+			if s.cfg.ClientTLS != nil {
+				scheme = "https://"
+			}
+			m.ClientURLs = []string{scheme + lis.Addr().String()}
+		}
 	}
 	s.watches.start()
 	s.leases.start()
@@ -251,9 +266,6 @@ func (s *Server) Start() error {
 		}),
 		grpc.UnaryInterceptor(s.authUnaryInterceptor),
 	}
-	if s.cfg.ClientTLS != nil {
-		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(s.cfg.ClientTLS)))
-	}
 	s.grpcSrv = grpc.NewServer(grpcOpts...)
 	pb.RegisterKVServer(s.grpcSrv, s)
 	pb.RegisterWatchServer(s.grpcSrv, s)
@@ -262,8 +274,19 @@ func (s *Server) Start() error {
 	pb.RegisterClusterServer(s.grpcSrv, s)
 	pb.RegisterMaintenanceServer(s.grpcSrv, s)
 
+	mux := newClientMux(lis, s.cfg.ClientTLS)
+	clientHTTPSrv := &http.Server{
+		Handler:           s.HTTPHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	grpcSrv := s.grpcSrv
+	s.mux = mux
+	s.clientHTTPSrv = clientHTTPSrv
 	go func() {
-		_ = s.grpcSrv.Serve(lis)
+		_ = clientHTTPSrv.Serve(mux.httpLis)
+	}()
+	go func() {
+		_ = grpcSrv.Serve(mux.grpcLis)
 	}()
 	return nil
 }
@@ -272,6 +295,12 @@ func (s *Server) Stop() error {
 	s.stopCorruptCheck()
 	s.stopAutoCompact()
 	s.stopHTTP()
+	if s.clientHTTPSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.clientHTTPSrv.Shutdown(ctx)
+		cancel()
+		s.clientHTTPSrv = nil
+	}
 	if s.leases != nil {
 		s.leases.stop()
 	}
@@ -294,7 +323,9 @@ func (s *Server) Stop() error {
 	if s.raft != nil {
 		s.raft.stop()
 	}
-	if s.lis != nil {
+	if s.mux != nil {
+		_ = s.mux.Close()
+	} else if s.lis != nil {
 		_ = s.lis.Close()
 	}
 	if s.backend != nil {

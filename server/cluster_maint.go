@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -30,11 +31,13 @@ type storedMember struct {
 }
 
 type clusterCommand struct {
-	Op        string    `json:"op"`
-	ID        uint64    `json:"id"`
-	PeerURLs  []string  `json:"peer_urls,omitempty"`
-	IsLearner bool      `json:"is_learner,omitempty"`
-	Request   requestID `json:"request,omitzero"`
+	Op         string    `json:"op"`
+	ID         uint64    `json:"id"`
+	Name       string    `json:"name,omitempty"`
+	PeerURLs   []string  `json:"peer_urls,omitempty"`
+	ClientURLs []string  `json:"client_urls,omitempty"`
+	IsLearner  bool      `json:"is_learner,omitempty"`
+	Request    requestID `json:"request,omitzero"`
 }
 
 type membership struct {
@@ -44,37 +47,163 @@ type membership struct {
 	backend storage.Backend
 }
 
+func normalizePeerURL(u string) string {
+	s := strings.TrimSpace(strings.TrimRight(u, "/"))
+	return s
+}
+
+func peerURLFromPeer(p Peer, hasPeerTLS bool) string {
+	if p.PeerURL != "" {
+		return p.PeerURL
+	}
+	if strings.Contains(p.PeerAddr, "://") {
+		return p.PeerAddr
+	}
+	if hasPeerTLS {
+		return "https://" + p.PeerAddr
+	}
+	return "http://" + p.PeerAddr
+}
+
 func newMembership(cfg Config, be storage.Backend) *membership {
 	m := &membership{
 		members: make(map[uint64]*pb.Member),
 		backend: be,
 	}
 	var maxID uint64 = cfg.MemberID
+	hasPeerTLS := cfg.PeerTLS != nil
 	if len(cfg.InitialCluster) > 0 {
 		for _, p := range cfg.InitialCluster {
+			peerURLs := []string{peerURLFromPeer(p, hasPeerTLS)}
+			var clientURLs []string
+			if p.ID == cfg.MemberID {
+				if len(cfg.AdvertisePeerURLs) > 0 {
+					peerURLs = append([]string(nil), cfg.AdvertisePeerURLs...)
+				}
+				if len(cfg.AdvertiseClientURLs) > 0 {
+					clientURLs = append([]string(nil), cfg.AdvertiseClientURLs...)
+				}
+			}
 			m.members[p.ID] = &pb.Member{
-				ID:       p.ID,
-				Name:     p.Name,
-				PeerURLs: []string{"http://" + p.PeerAddr},
+				ID:         p.ID,
+				Name:       p.Name,
+				PeerURLs:   peerURLs,
+				ClientURLs: clientURLs,
 			}
 			if p.ID > maxID {
 				maxID = p.ID
 			}
 		}
 	} else {
-		peerURL := "http://127.0.0.1:2380"
-		if cfg.PeerAddr != "" {
-			peerURL = "http://" + cfg.PeerAddr
+		peerURLs := cfg.AdvertisePeerURLs
+		if len(peerURLs) == 0 {
+			peerURL := "http://127.0.0.1:2380"
+			if cfg.PeerAddr != "" {
+				peerURL = peerURLFromPeer(Peer{PeerAddr: cfg.PeerAddr}, hasPeerTLS)
+			}
+			peerURLs = []string{peerURL}
 		}
 		m.members[cfg.MemberID] = &pb.Member{
-			ID:       cfg.MemberID,
-			Name:     cfg.Name,
-			PeerURLs: []string{peerURL},
+			ID:         cfg.MemberID,
+			Name:       cfg.Name,
+			PeerURLs:   append([]string(nil), peerURLs...),
+			ClientURLs: append([]string(nil), cfg.AdvertiseClientURLs...),
 		}
 	}
 	m.nextID.Store(maxID + 100)
 	_ = m.reload()
 	return m
+}
+
+func (m *membership) findByPeerURLs(urls []string) *pb.Member {
+	if len(urls) == 0 {
+		return nil
+	}
+	want := make(map[string]struct{}, len(urls))
+	for _, u := range urls {
+		want[normalizePeerURL(u)] = struct{}{}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, mem := range m.members {
+		for _, pu := range mem.PeerURLs {
+			if _, ok := want[normalizePeerURL(pu)]; ok {
+				return mem.Clone()
+			}
+		}
+	}
+	return nil
+}
+
+func (m *membership) replaceAll(list []*pb.Member) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.members)
+	var maxID uint64
+	for _, mem := range list {
+		m.members[mem.ID] = mem.Clone()
+		if mem.ID > maxID {
+			maxID = mem.ID
+		}
+	}
+	if maxID >= m.nextID.Load() {
+		m.nextID.Store(maxID + 1)
+	}
+}
+
+func (m *membership) forceSelf(id uint64, name string, peerURLs, clientURLs []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.members)
+	m.members[id] = &pb.Member{
+		ID:         id,
+		Name:       name,
+		PeerURLs:   append([]string(nil), peerURLs...),
+		ClientURLs: append([]string(nil), clientURLs...),
+	}
+	if id >= m.nextID.Load() {
+		m.nextID.Store(id + 1)
+	}
+	return m.persistLocked(nil)
+}
+
+func (m *membership) matchesSelf(id uint64, name string, clientURLs []string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	mem, ok := m.members[id]
+	if !ok {
+		return false
+	}
+	if mem.Name != name || len(mem.ClientURLs) != len(clientURLs) {
+		return false
+	}
+	for i := range clientURLs {
+		if mem.ClientURLs[i] != clientURLs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *membership) nextMemberID() uint64 {
+	m.mu.RLock()
+	var maxID uint64
+	for id := range m.members {
+		if id > maxID {
+			maxID = id
+		}
+	}
+	m.mu.RUnlock()
+	for {
+		cur := m.nextID.Load()
+		next := cur + 1
+		if maxID >= next {
+			next = maxID + 1
+		}
+		if m.nextID.CompareAndSwap(cur, next) {
+			return next
+		}
+	}
 }
 
 func (m *membership) reload() error {
@@ -161,6 +290,20 @@ func (m *membership) apply(cmd clusterCommand, extraOp *storage.WriteOp) (*pb.Me
 	var added *pb.Member
 	switch cmd.Op {
 	case "add":
+		if _, exists := m.members[cmd.ID]; exists {
+			return fail(rpctypes.ErrMemberExist)
+		}
+		want := make(map[string]struct{}, len(cmd.PeerURLs))
+		for _, u := range cmd.PeerURLs {
+			want[normalizePeerURL(u)] = struct{}{}
+		}
+		for _, existing := range m.members {
+			for _, pu := range existing.PeerURLs {
+				if _, dup := want[normalizePeerURL(pu)]; dup {
+					return fail(rpctypes.ErrPeerURLExist)
+				}
+			}
+		}
 		mem := &pb.Member{
 			ID:        cmd.ID,
 			PeerURLs:  append([]string(nil), cmd.PeerURLs...),
@@ -177,6 +320,18 @@ func (m *membership) apply(cmd clusterCommand, extraOp *storage.WriteOp) (*pb.Me
 			return fail(rpctypes.ErrMemberNotFound)
 		}
 		mem.PeerURLs = append([]string(nil), cmd.PeerURLs...)
+	case "publish":
+		mem, ok := m.members[cmd.ID]
+		if !ok {
+			return fail(rpctypes.ErrMemberNotFound)
+		}
+		if cmd.Name != "" {
+			mem.Name = cmd.Name
+		}
+		if len(cmd.ClientURLs) > 0 {
+			mem.ClientURLs = append([]string(nil), cmd.ClientURLs...)
+		}
+		added = mem.Clone()
 	case "promote":
 		mem, ok := m.members[cmd.ID]
 		if !ok {
@@ -251,7 +406,10 @@ func (s *Server) MemberList(ctx context.Context, _ *pb.MemberListRequest) (*pb.M
 }
 
 func (s *Server) MemberAdd(ctx context.Context, req *pb.MemberAddRequest) (*pb.MemberAddResponse, error) {
-	id := s.membership.nextID.Add(1)
+	if s.membership.findByPeerURLs(req.PeerURLs) != nil {
+		return nil, rpctypes.ErrPeerURLExist
+	}
+	id := s.membership.nextMemberID()
 	mem, err := s.execCluster(ctx, clusterCommand{
 		Op:        "add",
 		ID:        id,
@@ -310,7 +468,7 @@ func (s *Server) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.StatusRes
 	raftIdx, raftTerm := s.raftStatus()
 	return &pb.StatusResponse{
 		Header:           s.header(s.store.Rev()),
-		Version:          "3.7.3-xetcd",
+		Version:          s.serverVersion(),
 		DbSize:           sz,
 		DbSizeInUse:      szInUse,
 		Leader:           leader,
@@ -380,7 +538,7 @@ func (s *Server) Snapshot(_ *pb.SnapshotRequest, stream pb.Maintenance_SnapshotS
 	snapDone := make(chan struct{})
 	go func() {
 		defer close(snapDone)
-		err := s.store.Snapshot(pw)
+		err := s.store.SnapshotMVCC(pw)
 		_ = pw.CloseWithError(err)
 	}()
 	defer func() {
@@ -527,6 +685,6 @@ func (s *Server) Alarm(ctx context.Context, req *pb.AlarmRequest) (*pb.AlarmResp
 func (s *Server) Downgrade(ctx context.Context, req *pb.DowngradeRequest) (*pb.DowngradeResponse, error) {
 	return &pb.DowngradeResponse{
 		Header:  s.header(s.store.Rev()),
-		Version: "3.7.3-xetcd",
+		Version: s.serverVersion(),
 	}, nil
 }

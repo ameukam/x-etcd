@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"flag"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -73,5 +74,66 @@ func TestStripURLScheme(t *testing.T) {
 		if got := stripURLScheme(tc.in); got != tc.want {
 			t.Errorf("stripURLScheme(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestApplyEtcdEnvAndParseInitialCluster(t *testing.T) {
+	t.Parallel()
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	name := fs.String("name", "default", "")
+	dataDir := fs.String("data-dir", "", "")
+	listenClient := fs.String("listen-client-urls", "", "")
+	clusterFlag := fs.String("initial-cluster", "", "")
+	clusterState := fs.String("initial-cluster-state", "new", "")
+	clusterToken := fs.String("initial-cluster-token", "", "")
+	version := fs.String("version", "", "")
+	strictReconfig := fs.Bool("strict-reconfig-check", false, "")
+
+	if err := fs.Parse([]string{"--name=cli-wins"}); err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	envMap := map[string]string{
+		"ETCD_NAME":                  "env-ignored",
+		"ETCD_DATA_DIR":              "/var/etcd/data",
+		"ETCD_LISTEN_CLIENT_URLS":    "https://0.0.0.0:4001",
+		"ETCD_INITIAL_CLUSTER":       "etcd-a=https://etcd-a.internal:2380,etcd-b=https://etcd-b.internal:2380",
+		"ETCD_INITIAL_CLUSTER_STATE": "existing",
+		"ETCD_INITIAL_CLUSTER_TOKEN": "tok-123",
+		"ETCD_STRICT_RECONFIG_CHECK": "true",
+		"XETCD_VERSION":              "3.7.4",
+	}
+	err := applyEtcdEnv(fs, func(k string) (string, bool) {
+		v, ok := envMap[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatalf("applyEtcdEnv: %v", err)
+	}
+	if *name != "cli-wins" {
+		t.Fatalf("CLI flag should win over env: got name=%q", *name)
+	}
+	if *dataDir != "/var/etcd/data" || *listenClient != "https://0.0.0.0:4001" ||
+		*clusterState != "existing" || *clusterToken != "tok-123" || !*strictReconfig || *version != "3.7.4" {
+		t.Fatalf("unexpected env-applied flags: dataDir=%q listen=%q state=%q token=%q strict=%v ver=%q",
+			*dataDir, *listenClient, *clusterState, *clusterToken, *strictReconfig, *version)
+	}
+
+	peers, cid, explicit, err := parseInitialCluster(*clusterFlag, *clusterToken)
+	if err != nil {
+		t.Fatalf("parseInitialCluster(etcd format): %v", err)
+	}
+	if explicit || cid == 0 || len(peers) != 2 {
+		t.Fatalf("unexpected parsed etcd cluster: explicit=%v cid=%d peers=%+v", explicit, cid, peers)
+	}
+	if peers[0].Name != "etcd-a" || peers[0].PeerURL != "https://etcd-a.internal:2380" || peers[0].PeerAddr != "etcd-a.internal:2380" || peers[0].ID == 0 {
+		t.Fatalf("unexpected peer[0]: %+v", peers[0])
+	}
+	if peers[0].ID == peers[1].ID {
+		t.Fatalf("expected distinct deterministic peer IDs, got %d", peers[0].ID)
+	}
+	// Legacy x-etcd explicit id=name=addr format must continue to work.
+	legacyPeers, _, legacyExplicit, err := parseInitialCluster("1=n1=10.0.0.1:2380,2=n2=10.0.0.2:2380", "")
+	if err != nil || !legacyExplicit || len(legacyPeers) != 2 || legacyPeers[0].ID != 1 || legacyPeers[1].ID != 2 {
+		t.Fatalf("legacy parseInitialCluster failed: err=%v explicit=%v peers=%+v", err, legacyExplicit, legacyPeers)
 	}
 }

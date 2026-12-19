@@ -1,0 +1,33 @@
+# Multi-arch kOps 1.37 custom etcd image packaging x-etcd as /usr/local/bin/etcd,
+# x-etcdutl as /usr/local/bin/etcdutl, and upstream etcdctl as /usr/local/bin/etcdctl.
+#
+# Build and push (example):
+#   docker buildx build --platform linux/amd64,linux/arm64 \
+#     -f deploy/Dockerfile.kops \
+#     --build-arg XETCD_VERSION=3.7.4 \
+#     -t ghcr.io/<org>/x-etcd:v3.7.4 --push .
+
+ARG GO_VERSION=1.27
+ARG ETCDCTL_IMAGE=registry.k8s.io/etcd:3.6.0-0
+ARG XETCD_VERSION=3.7.4
+
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS builder
+ARG TARGETOS
+ARG TARGETARCH
+ARG XETCD_VERSION=3.7.4
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X main.defaultVersion=${XETCD_VERSION}" -o /out/etcd ./cmd/x-etcd && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/etcdutl ./cmd/x-etcdutl
+
+FROM ${ETCDCTL_IMAGE} AS etcdctl-src
+
+FROM gcr.io/distroless/static-debian12:nonroot
+ARG XETCD_VERSION=3.7.4
+ENV XETCD_VERSION=${XETCD_VERSION}
+COPY --from=builder /out/etcd /usr/local/bin/etcd
+COPY --from=builder /out/etcdutl /usr/local/bin/etcdutl
+COPY --from=etcdctl-src /usr/local/bin/etcdctl /usr/local/bin/etcdctl
+ENTRYPOINT ["/usr/local/bin/etcd"]
