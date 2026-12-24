@@ -51,4 +51,4 @@ ROUNDS=4 ETCD_BIN="$(command -v etcd)" ./benchmarking/run_ab_etcd.sh
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Proprietary (All Rights Reserved): see [LICENSE](LICENSE).

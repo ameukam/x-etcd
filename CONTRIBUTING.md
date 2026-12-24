@@ -44,4 +44,4 @@ The gate supplements, not replaces, the existing Go presubmits. Run `./hack/veri
 
 ## Review and rights
 
-Report the commit, tool versions, exact commands, evidence location, known limitations and negative results. Follow the [research protocol](docs/research.md) for independent review and disclosure. Preserve relevant notices and submit only material you can contribute under [Apache-2.0](LICENSE). Obtain consent before adding citation credit. A contribution or a Git identity alone does not establish scientific authorship. Never move a frozen review tag to hide a correction.
+Report the commit, tool versions, exact commands, evidence location, known limitations and negative results. Follow the [research protocol](docs/research.md) for independent review and disclosure. Only the author is permitted to modify this repository; see [LICENSE](LICENSE). Obtain consent before adding citation credit. A contribution or a Git identity alone does not establish scientific authorship. Never move a frozen review tag to hide a correction.

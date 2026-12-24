@@ -8,7 +8,7 @@ authors:
   - family-names: Meukam
     given-names: Arnaud
     orcid: https://orcid.org/0009-0002-3651-759X
-license: Apache-2.0
+license-url: https://github.com/ameukam/x-etcd/blob/main/LICENSE
 repository-code: https://github.com/ameukam/x-etcd
 version: 0.1.1-research
 abstract: >-
